@@ -1,7 +1,7 @@
 import {confirmedWecomAck} from '../wecom-ack-proof.mjs';
 import {createHash,randomBytes} from 'node:crypto';
 import {AUTH_FIELDS,ROUTES,MEMBER_ID_FIELDS,parseBody,authenticate,dispatchInput,memberKey,fingerprint,signature,stringifyBody,failure} from './protocol.mjs';
-import {remarkName,recipientIdentity,physicalRecipientIdentity,memberIdentity,memberLimit,businessDay,businessDayEnd} from './domain.mjs';
+import {PHONE_LEAD_REMARK,remarkName,recipientIdentity,physicalRecipientIdentity,memberIdentity,memberLimit,businessDay,businessDayEnd} from './domain.mjs';
 import {bounded} from './platform.mjs';
 const key=(app,id)=>JSON.stringify([app,id]);
 const fixedCode=value=>typeof value==='string'&&/^[a-z0-9_]{1,100}$/.test(value)?value:'execution_outcome_unknown';
@@ -135,7 +135,7 @@ export function createService({store,clients,platform,fetchImpl=fetch,clock=Date
       const previous=s.recipients.findIndex(r=>r.key===recipientKey);
       if(previous<0)s.recipients.push(reservation);else s.recipients[previous]=reservation;
       s.leads.push({appId:client.appId,leadId:id,input,fingerprint:hash,target:{...target},recipientKey,callbackUrl:client.callbackUrl,
-        requestId,deviceId:row.deviceId,stage:'queued',createdAt:clock(),nextAt:clock(),attempts:0});
+        remarkFormat:PHONE_LEAD_REMARK,requestId,deviceId:row.deviceId,stage:'queued',createdAt:clock(),nextAt:clock(),attempts:0});
     });
     return response(true,200,platform.mode==='preview'?'已接收（本地预览，不发送邀请）':'已接收');
   }

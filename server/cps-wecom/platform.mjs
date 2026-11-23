@@ -1,4 +1,4 @@
-import {remarkName} from './domain.mjs';
+import {PHONE_LEAD_REMARK,remarkName} from './domain.mjs';
 // Existing platform administrator credential stays inside this server adapter.
 // CPS callers never receive it. No ADB, scanning, recovery or control calls.
 export function createPlatform({baseUrl,token,fetchImpl=fetch,mode='preview'}={}) {
@@ -18,7 +18,8 @@ export function createPlatform({baseUrl,token,fetchImpl=fetch,mode='preview'}={}
       return {...v,revision:internal.revision,bindings:internal.bindings,devices:v.devices.map(d=>{const matches=internal.devices.filter(i=>i.deviceNumber===d.deviceNumber);return {...d,deviceId:matches.length===1?matches[0].deviceId:null,remarkPhoneReady:matches.length===1&&matches[0].cpsRemarkPhoneReady===true};})};
     },
     async submit(lead,configurationRevision){
-      const name=remarkName({...lead.input,lead_id:lead.leadId});
+      // Leads admitted before the format change have no marker and retain their original remark.
+      const name=lead.remarkFormat===PHONE_LEAD_REMARK ? remarkName({...lead.input,lead_id:lead.leadId}) : lead.leadId;
       const v=await call('POST','/api/v1/user/automation/wecom-preview-tasks',{deviceId:lead.deviceId,requestId:lead.requestId,appSlot:lead.target.appSlot,phoneNumber:lead.input.phone,remarkName:name,description:'leadId:'+lead.leadId,requireRemarkPhone:true,mode,
         ...(configurationRevision === undefined ? {} : {configurationRevision})});
       if(typeof v.task?.jobId!=='string')throw Error('cps_platform_outcome_unknown');return v.task;
