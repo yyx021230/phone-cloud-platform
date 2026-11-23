@@ -1,0 +1,105 @@
+{
+  "candidate": "platform-integration-20261123-rc.3",
+  "candidateCommit": "48baa4c82a0754d94ebd48307931effcf1a94c09",
+  "status": "prepared-locally-no-activation",
+  "preparedFromProduction": true,
+  "uploaded": false,
+  "deployed": false,
+  "productionLastActivityCheckUtc": "2026-11-23T09:58:57Z",
+  "preparationScope": {
+    "files": 19,
+    "productionRebases": 6,
+    "rollbackFiles": 15,
+    "newPaths": 4
+  },
+  "media": {
+    "mode": "live",
+    "binarySha256": "d3a9eab65555680f1a7efe6d1746f315e25c69059d49aff40a0a45d292feec35",
+    "bitsPerSecond": 8000000,
+    "packetsPerGroup": 2
+  },
+  "artifactLocalDirectory": "/Users/yyx/.codex/worktrees/platform-integration-20261123/prod-prep-rc.3.BGw3C3/packages",
+  "artifacts": [
+    {
+      "file": "main-candidate.tar.gz",
+      "sha256": "da1f3988e182664634bebc65d44eca662e2acc1a268fdb2acf35e3bd2c8d16f1",
+      "files": 11
+    },
+    {
+      "file": "main-rollback.tar.gz",
+      "sha256": "e62f8cd8d40e5371c61bb7d035b080a75c5e334a00297f1c335856deeef8f8f1",
+      "files": 7
+    },
+    {
+      "file": "cps-candidate.tar.gz",
+      "sha256": "b268d1d4ce4a062f31d1c1b656b2ece42e400f4bae05ea659d8febeb68e643a0",
+      "files": 3
+    },
+    {
+      "file": "cps-rollback.tar.gz",
+      "sha256": "f8ad419e227f27ced46165010014dd1a7eefb677b83d5b9a5cfbb84ff1b1708e",
+      "files": 3
+    },
+    {
+      "file": "batch-candidate.tar.gz",
+      "sha256": "cebd7cb1c1b7ab65cc5ddbd17b852a76c1b01f40ac5c2756fd3a56f014ecaf79",
+      "files": 1
+    },
+    {
+      "file": "batch-rollback.tar.gz",
+      "sha256": "0a0c3d1bb593e20e955d855ee83872c53f432758e35d798a6690fc96edd36ec9",
+      "files": 1
+    },
+    {
+      "file": "agent-candidate.tar.gz",
+      "sha256": "04a6a9a434bb717518833a82ca091047d989aacebbbdad2f9b849bb669067b53",
+      "files": 4
+    },
+    {
+      "file": "agent-rollback.tar.gz",
+      "sha256": "fbfe237171f1fc86363308bb4da4c459be0ae087c7d5ec5aac1adf6365891ca2",
+      "files": 4
+    }
+  ],
+  "validation": {
+    "preparedNode": {
+      "passed": 2467,
+      "optionalPostgresSkips": 6,
+      "failures": 7,
+      "reproducedSameOnExactBaseline": 7
+    },
+    "preparedPostgres": {
+      "passed": 106,
+      "execution": "serial-disposable"
+    },
+    "preparedPython": {
+      "passed": 1927,
+      "scope": "with active release helper closure"
+    },
+    "preparedChrome": {
+      "passed": true,
+      "widths": [
+        1440,
+        390
+      ]
+    }
+  },
+  "latestObserved": {
+    "mediaReaders": 1,
+    "mediaPublishers": 1,
+    "runningNameLookups": 4,
+    "runningNameLookupPreparations": 1,
+    "activeLocks": 2,
+    "cpsRecentAcceptedDays": 7,
+    "cpsRecentAccepted": 416,
+    "cpsRecentAcceptedOver8Digits": 0
+  },
+  "activationRequires": [
+    "confirmed release window on this prepared version",
+    "fresh running-file and startup fingerprint check",
+    "zero conflicting real activity after independent rechecks",
+    "persistent-state and production rollback metadata plus runtime images",
+    "actual host D-075 pre/post and system ADB invariants",
+    "CPS caller compatibility and separately authorized canary where needed"
+  ]
+}
