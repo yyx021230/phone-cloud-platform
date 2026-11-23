@@ -51,6 +51,15 @@ class SearchViewTests(unittest.TestCase):
   node=w.Node('android.widget.SearchView',name='unknown',text='手机号')
   with self.assertRaises(w.StopPreview):w.editor(frame(node))
   with self.assertRaises(w.StopPreview):w.editor(frame(replace(node,name='com.tencent.wework:id/m0f'),w.Node('android.widget.EditText',text='手机号')))
+ def test_vivo_keyboard_composition_is_not_the_201_phone_editor(self):
+  from test_wecom_invite_preview import frame
+  field=w.Node('android.widget.SearchView','手机号','com.tencent.wework:id/m0r')
+  keyboard=w.Node('android.widget.EditText',name=w.VIVO_IME_COMPOSING_EDITOR)
+  self.assertEqual(w.resolve_action('enter_phone',frame(keyboard,field),PHONE),field)
+  with self.assertRaises(w.StopPreview):w.editor(frame(keyboard))
+  populated=replace(field,text=PHONE)
+  row=w.Node('android.widget.TextView','网络查找手机/邮箱：'+PHONE)
+  self.assertEqual(w.resolve_action('search',frame(keyboard,populated,row),PHONE),row)
  def test_observed_searchview_input_uses_one_live_write_and_lost_lease_stops(self):
   from test_wecom_invite_preview import frame
   page=frame(w.Node('android.widget.SearchView',name='com.tencent.wework:id/m0f',text='手机号',desc='手机号，搜索框，空白'))

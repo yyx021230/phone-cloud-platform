@@ -6,7 +6,7 @@ import vm from "node:vm";
 import {isManagedLookupTask} from "./managed-lookup-delivery.mjs";
 import { WECOM_PREVIEW_DEVICES as pool, previewTarget, previewRequest, previewLease, previewRemarkInput, previewRemarkFingerprint, createPreviewSubmissionGate, invitationRequest, publicInvitation, publicWecomDevice } from "./wecom-preview.mjs";
 
-test("legacy identities plus the two local single-account phones have exact bindings", () => {
+test("repository phone profiles have matching platform and Agent bindings", () => {
   assert.deepEqual(pool, JSON.parse(fs.readFileSync(new URL("../windows-agent/scripts/wecom_preview_devices.json", import.meta.url), "utf8")));
   assert.deepEqual(Object.keys(pool).sort(), ['23','25','43','59','93','145','155','157','200','202'].sort());
   for (const [number, entry] of Object.entries(pool)) {
@@ -143,6 +143,11 @@ test("integration inventory separates online/busy/WeCom eligibility and never ex
   const wrong=publicWecomDevice({...device,deviceName:'67'},live);assert.equal(wrong.online,true);assert.equal(wrong.available,false);assert.equal(wrong.unavailableReason,'wecom_not_configured');
   assert.equal(publicWecomDevice({...device,adb:{serial:'wrong'}},live).wecomAllowed,false);
   assert.equal(publicWecomDevice(device,{...live,occupancy:{kind:'wecom_customer_preview'}}).busyReason,'企微加客户');
+  const executorFault=publicWecomDevice(device,{...live,occupancy:{kind:'wecom_physical_cleanup',deviceFault:true}});
+  assert.equal(executorFault.busy,false);
+  assert.equal(executorFault.occupancy,null);
+  assert.equal(executorFault.available,false);
+  assert.equal(executorFault.unavailableReason,'wecom_worker_exit_unconfirmed');
 });
 
 

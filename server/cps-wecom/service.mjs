@@ -1,3 +1,4 @@
+import {confirmedWecomAck} from '../wecom-ack-proof.mjs';
 import {createHash,randomBytes} from 'node:crypto';
 import {AUTH_FIELDS,ROUTES,MEMBER_ID_FIELDS,parseBody,authenticate,dispatchInput,memberKey,fingerprint,signature,stringifyBody,failure} from './protocol.mjs';
 import {remarkName,recipientIdentity,physicalRecipientIdentity,memberIdentity,memberLimit,businessDay,businessDayEnd} from './domain.mjs';
@@ -5,7 +6,7 @@ import {bounded} from './platform.mjs';
 const key=(app,id)=>JSON.stringify([app,id]);
 const fixedCode=value=>typeof value==='string'&&/^[a-z0-9_]{1,100}$/.test(value)?value:'execution_outcome_unknown';
 const activeStages=new Set(['queued','dispatching','reconcile','submitted','callback_pending','callback_inflight']);
-const reasons={member_not_configured:'指定企微成员未配置手机与主号/分身映射',member_binding_unverified:'指定企微成员未启用或未完成账号绑定核验',member_rate_limited:'指定企微成员添加过频，暂停新任务',device_not_listed:'指定成员的设备未上架',adb_offline:'指定成员的手机连接离线',agent_offline:'指定成员的执行端离线',device_busy:'指定成员的设备正在被占用',device_number_conflict:'指定成员的手机编号映射未确认',wecom_not_configured:'指定成员的设备或应用未在已验证企微范围',remark_phone_protocol_not_ready:'指定成员的执行器尚未就绪（备注手机号校验协议）'};
+const reasons={wecom_poco_unavailable:'指定手机的企微读取组件尚未就绪',member_not_configured:'指定企微成员未配置手机与主号/分身映射',member_binding_unverified:'指定企微成员未启用或未完成账号绑定核验',member_rate_limited:'指定企微成员添加过频，暂停新任务',device_not_listed:'指定成员的设备未上架',adb_offline:'指定成员的手机连接离线',agent_offline:'指定成员的执行端离线',device_busy:'指定成员的设备正在被占用',device_number_conflict:'指定成员的手机编号映射未确认',wecom_not_configured:'指定成员的设备或应用未在已验证企微范围',remark_phone_protocol_not_ready:'指定成员的执行器尚未就绪（备注手机号校验协议）',wecom_worker_exit_unconfirmed:'上一条企微任务已结束，设备正在复查执行器退出状态'};
 
 function sameDispatch(prior,input,hash) {
   if(prior.fingerprint===hash)return true;
@@ -54,7 +55,9 @@ export function createService({store,clients,platform,fetchImpl=fetch,clock=Date
     if(row.listed!==true)return 'device_not_listed';
     if(row.adbOnline!==true)return 'adb_offline';
     if(row.agentOnline!==true)return 'agent_offline';
+    if(row.unavailableReason==='wecom_worker_exit_unconfirmed')return 'wecom_worker_exit_unconfirmed';
     if(row.busy===true)return 'device_busy';
+    if(row.unavailableReason==='wecom_poco_unavailable')return 'wecom_poco_unavailable';
     if(row.wecomAllowed!==true)return row.unavailableReason==='device_number_conflict'?'device_number_conflict':'wecom_not_configured';
     if(typeof row.deviceId!=='string'||!row.deviceId.startsWith('adb:'))return 'device_number_conflict';
     if(row.remarkPhoneReady!==true)return 'remark_phone_protocol_not_ready';
@@ -137,7 +140,7 @@ export function createService({store,clients,platform,fetchImpl=fetch,clock=Date
     let outcome;
     if(result.code==='already_contact'&&result.sendStatus==='not_attempted'&&result.remarkSaveStatus!=='unknown')outcome={result:'duplicate'};
     else if(job.status==='succeeded'&&result.invitationRequestConfirmed===true&&result.remarkPhoneSet===true
-        &&(result.invitationRequestProof==='wecom_system_dialog_v1'
+        &&(confirmedWecomAck(result,{androidUser:job.androidUser}).invitationRequestConfirmed===true
           ||(platform.localInvitationProof===true&&['wecom_system_toast_v1','wecom_sent_overlay_v1'].includes(result.invitationRequestProof))))outcome={result:'success',remark_phone_set:true};
     else if(result.code==='wecom_add_friend_too_frequent'&&result.addFriendLimitConfirmed===true&&result.addFriendLimitProof==='wecom_system_dialog_v1')outcome={result:'failed',fail_reason:'添加好友过于频繁'};
     await update(lead,(r,s)=>{
@@ -205,7 +208,7 @@ export function createService({store,clients,platform,fetchImpl=fetch,clock=Date
       await ready;
       const due=store.snapshot().leads.filter(r=>activeStages.has(r.stage)&&r.nextAt<=clock()&&!inFlight.has(key(r.appId,r.leadId))).sort((a,b)=>a.nextAt-b.nextAt);
       const queued=[],other=[],phones=new Set();
-      for(const r of due){if(r.stage==='queued'){if(queued.length<2&&!phones.has(r.deviceId)){phones.add(r.deviceId);queued.push(r);}}else if(other.length<6)other.push(r);}
+      for(const r of due){if(r.stage==='queued'){if(queued.length<3&&!phones.has(r.deviceId)){phones.add(r.deviceId);queued.push(r);}}else if(other.length<6)other.push(r);}
       await Promise.allSettled([...queued,...other].map(async lead=>{
         const id=key(lead.appId,lead.leadId);inFlight.add(id);
         try{await processLead(lead);}catch{await update(lead,r=>{r.nextAt=clock()+5000;r.error='upstream_or_storage_unavailable';}).catch(()=>{});}finally{inFlight.delete(id);}

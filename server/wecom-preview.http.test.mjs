@@ -57,6 +57,10 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   const user = (await request("POST", "/api/v1/auth/login", "", { username: "preview_user", password: "fixture-user-only" })).session.token;
   const agent = (await request("POST", "/api/v1/windows-agents", admin, { agentId: "fixture-agent", agentName: "Fixture" }, 201)).token;
   const { WECOM_PREVIEW_DEVICES: pool } = await import("./wecom-preview.mjs");
+  const inventoryTotal = Object.keys(pool).length + 1;
+  // Use existing repository test profiles, not the private production binding.
+  const thirdDeviceNumber = "93";
+  const singleNumbers = ["200", "202", thirdDeviceNumber];
   await request("POST", "/api/v1/windows-agents/fixture-agent/devices/sync", agent, {
     agent: { agentId: "fixture-agent" }, devices: [...Object.values(pool).map(d => ({ adbSerial: d.serial, state: "device", model: "Fixture" })), { adbSerial: "fixture-extra", state: "device", model: "OtherFixture" }]
   });
@@ -66,15 +70,15 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   await request('GET',discovery,'',undefined,401);await request('GET',discovery,user,undefined,401);
   await request('GET',discovery+'?onlineOnly=invalid',admin,undefined,400);
   const fullInventory=await request('GET',discovery,admin);
-  assert.equal(fullInventory.total,11);assert.ok(fullInventory.updatedAt);assert.deepEqual(fullInventory.capacity,{limit:2,active:0,remaining:2});
+  assert.equal(fullInventory.total,inventoryTotal);assert.ok(fullInventory.updatedAt);assert.deepEqual(fullInventory.capacity,{limit:3,active:0,remaining:3});
   const live59=fullInventory.devices.find(d=>d.deviceNumber==='59');assert.equal(live59.available,true);assert.equal(live59.online,true);assert.equal(live59.busy,false);
   assert.deepEqual(fullInventory.devices.find(d=>d.deviceNumber==='155').appSlots.map(s=>s.appSlot),['main','clone']);
-  for (const number of ['200','202']) assert.deepEqual(fullInventory.devices.find(d=>d.deviceNumber===number).appSlots.map(s=>s.appSlot),['main']);
+  for (const number of singleNumbers) assert.deepEqual(fullInventory.devices.find(d=>d.deviceNumber===number).appSlots.map(s=>s.appSlot),['main']);
   const other=fullInventory.devices.find(d=>d.deviceNumber==='67');assert.equal(other.online,true);assert.equal(other.wecomAllowed,false);assert.equal(other.available,false);
-  assert.equal((await request('GET',discovery+'?onlineOnly=true',admin)).total,11);
+  assert.equal((await request('GET',discovery+'?onlineOnly=true',admin)).total,inventoryTotal);
   await request('POST','/api/v1/windows-agents/fixture-agent/devices/sync',agent,{agent:{agentId:'fixture-agent'},devices:[...Object.values(pool).map(d=>({adbSerial:d.serial,state:'device',model:'Fixture'})),{adbSerial:'fixture-extra',state:'offline',model:'OtherFixture'}]});
-  assert.equal((await request('GET',discovery,admin)).total,11,'default includes offline devices');
-  assert.equal((await request('GET',discovery+'?onlineOnly=true',admin)).total,10,'online filter excludes the offline phone');
+  assert.equal((await request('GET',discovery,admin)).total,inventoryTotal,'default includes offline devices');
+  assert.equal((await request('GET',discovery+'?onlineOnly=true',admin)).total,inventoryTotal - 1,'online filter excludes the offline phone');
   const route="/api/v1/user/automation/wecom-preview-tasks";
   const next="/api/v1/windows-agents/fixture-agent/tasks/next";
   cleanupFixture=createSimulatedWecomCleanup({request,agentId:"fixture-agent",token:agent,nextRoute:next+"?wecomPreview=wecom-invitation-v4&wecomCleanupProtocol=1&wecomCausalProtocol=wecom-causal-v1"});
@@ -87,7 +91,7 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   await request("POST",route,admin,{...input,remarkName:"字".repeat(21)},400);
   await request("POST",route,admin,{...input,description:null},400);
   const allowed=await request("GET","/api/v1/user/automation/wecom-preview-devices",admin);
-  assert.equal(allowed.devices.length,10);assert.equal(allowed.devices.find(d=>d.deviceNumber==="155").androidUser,999);
+  assert.equal(allowed.devices.length,inventoryTotal - 1);assert.equal(allowed.devices.find(d=>d.deviceNumber==="155").androidUser,999);
   assert.deepEqual(allowed.devices.find(d=>d.deviceNumber==="155").appSlots.map(s=>[s.appSlot,s.androidUser]),[["main",0],["clone",999]]);
   await request("POST",route,admin,{...input,appSlot:"clone"},409);
   await request("POST",route,admin,{...input,appSlot:"auto"},400);
@@ -96,7 +100,7 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   const allocated=(await request('GET',discovery,admin)).devices.find(d=>d.deviceNumber==='25');
   assert.equal(allocated.busy,true);assert.equal(allocated.available,false);assert.equal(allocated.busyReason,'企微加客户');
   assert.equal(allocated.occupancy.type,'wecom_customer_preview');assert.equal(allocated.occupancy.taskId,undefined);
-  assert.equal((await request('GET',discovery,admin)).capacity.remaining,1);
+  assert.equal((await request('GET',discovery,admin)).capacity.remaining,2);
 
   await request("POST",route,admin,{...input,phoneNumber:"13900139000"},409);
   await request("POST",route,admin,{...input,requestId:"request_fixture_002"},409);
@@ -122,8 +126,7 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   const clone=(await request("POST",route,admin,cloneInput,201)).task;
   assert.equal(clone.appSlot,"clone");
   await request("POST",route,admin,{...cloneInput,appSlot:"main"},409);
-  await request("POST",route,admin,{...input,deviceId:"adb:"+pool["23"].serial,requestId:"request_capacity_001"},429);
-  assert.equal((await request("POST",route,admin,input,200)).task.jobId,a.task.jobId,"replay is allowed at capacity");
+  assert.equal((await request("POST",route,admin,input,200)).task.jobId,a.task.jobId,"replay keeps the original task");
   const clonePicked=(await request("GET",next+"?wecomPreview=wecom-invitation-v4&wecomCleanupProtocol=1&wecomCausalProtocol=wecom-causal-v1",agent)).task;
   assert.equal(clonePicked.deviceId,cloneInput.deviceId);assert.equal(clonePicked.payload.androidUser,999,"another phone can proceed while first is running");
   assert.equal(clonePicked.payload.remarkName,"测试客户");assert.equal(clonePicked.payload.description,"接口联调测试");
@@ -138,7 +141,26 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   assert.equal(done.result.errorInfo,undefined);
   const replay=await request("POST",route,admin,input,200);assert.equal(replay.task.jobId,done.jobId);
   await request("POST",route,admin,{...cloneInput,appSlot:"main",requestId:"request_same_phone_main"},409);
+  const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=", "base64");
+  const eventsPath = "/api/v1/windows-agent-tasks/" + clonePicked.taskId + "/events";
+  await request("POST", eventsPath, agent, { phase: "finish", level: "warn", errorCode: "remark_persistence_unconfirmed",
+    uiSnapshot: "失败截图已脱敏\n客户资料核验通过 否",
+    screenshot: { mimeType: "image/png", dataUrl: "data:image/png;base64," + image.toString("base64") },
+    detail: { diagnostic: { wecomFailureCapture: { state: "captured", recipientProfileVerified: false } } }
+  }, 201);
   await request("POST",`/api/v1/windows-agent-tasks/${clonePicked.taskId}/status`,agent,{status:"failed",result:{previewStatus:"blocked",previewCode:"remark_persistence_unconfirmed",remarkSaveStatus:"unknown"}});
+  await request("GET", eventsPath, user, undefined, 401);
+  const history = await request("GET", eventsPath, admin);
+  const failures = history.events.filter(item => item.hasScreenshot);
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].errorCode, "remark_persistence_unconfirmed");
+  assert.match(failures[0].uiSnapshot, /失败截图已脱敏/);
+  const screenshot = await fetch(base + failures[0].screenshot.url);
+  assert.equal(screenshot.status, 200);
+  assert.deepEqual(Buffer.from(await screenshot.arrayBuffer()), image);
+  const previewResult = (await request("GET", route + "/" + clone.jobId, admin)).task.result;
+  assert.equal(previewResult.screenshot, undefined);
+  assert.equal(previewResult.invitationSent, false);
   const stopped=(await request("GET",`${route}/${clone.jobId}`,admin)).task;
   assert.equal(stopped.result.remarkSaveStatus,"unknown");assert.equal(stopped.result.code,"remark_persistence_unconfirmed");
   assert.equal(stopped.result.errorInfo.category,'result_unconfirmed');assert.equal(stopped.result.errorInfo.outcomeUnconfirmed,true);
@@ -282,7 +304,7 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   const callbackRows=[];const cpsSecret='fixture-cps-contract-secret',singleSecret='fixture-main-document-only';let singleCallbackFailures=1;
   const cpsReceiver=http.createServer(async(req,res)=>{assert.equal(req.method,'POST');assert.equal(req.url,'/api/v1/lead/callback');let raw='';for await(const chunk of req)raw+=chunk;const data=parseBody(raw);assert.equal(signature(data,data.app_id==='fixture_single_main'?singleSecret:cpsSecret),data.sign);callbackRows.push(data);const failed=data.app_id==='fixture_single_main'&&(singleCallbackFailures-- > 0);res.statusCode=failed?500:200;res.setHeader('content-type','application/json');res.end(JSON.stringify({success:!failed,code:failed?500:200}));});
   await listen(cpsReceiver);t.after(()=>{cpsReceiver.closeAllConnections();return new Promise(r=>cpsReceiver.close(r));});
-  const singleMembers=[{deviceNumber:'200',appSlot:'main',bindingVerified:true,wecom_phone:'13900139200'},{deviceNumber:'202',appSlot:'main',bindingVerified:true,wecom_phone:'13900139202'}];
+  const singleMembers = singleNumbers.map(deviceNumber => ({deviceNumber, appSlot:'main', bindingVerified:true, wecom_phone:'13900139'+deviceNumber.padStart(3,'0')}));
   const clients=parseClients(JSON.stringify([{appId:'fixture_cps',secret:cpsSecret,callbackUrl:'http://127.0.0.1:'+cpsReceiver.address().port+'/api/v1/lead/callback',allowLoopbackTest:true,allDeviceStatus:true,members:[{deviceNumber:'43',appSlot:'main',bindingVerified:true,wecom_corp_id:'ww_fixture',wecom_userid:'member_main'},{deviceNumber:'59',appSlot:'main',bindingVerified:true,wecom_corp_id:'ww_fixture',wecom_userid:'busy_member'},{deviceNumber:'155',appSlot:'clone',bindingVerified:true,wecom_corp_id:'ww_fixture',wecom_userid:'idle_clone'}]},
     {appId:'fixture_single_main',secret:singleSecret,callbackUrl:'http://127.0.0.1:'+cpsReceiver.address().port+'/api/v1/lead/callback',allowLoopbackTest:true,allDeviceStatus:true,members:singleMembers}]));
   const cpsDir=await fs.mkdtemp(path.join(os.tmpdir(),'cps-real-http-'));
@@ -292,7 +314,7 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   t.after(async()=>{cpsServer.closeAllConnections();await new Promise(r=>cpsServer.close(r));await cpsService.close();await fs.rm(cpsDir,{recursive:true,force:true});});
   const cpsCall=async(endpoint,input)=>{const body={...input,app_id:'fixture_cps',timestamp:Date.now(),nonce:(await import('node:crypto')).randomBytes(16).toString('hex')};body.sign=signature(body,cpsSecret);const r=await fetch('http://127.0.0.1:'+cpsServer.address().port+endpoint,{method:'POST',headers:{'content-type':'application/json'},body:stringifyBody(body)});assert.equal(r.status,200);return r.json();};
   assert.equal((await request('GET',cpsPoll,agent)).task,null);
-  const cpsDevices=await cpsCall(ROUTES.devices,{});assert.equal(cpsDevices.result.total,11);assert.equal(cpsDevices.result.devices.find(d=>d.device_number==='43').accounts[0].wecom_userid,'member_main');
+  const cpsDevices=await cpsCall(ROUTES.devices,{});assert.equal(cpsDevices.result.total,inventoryTotal);assert.equal(cpsDevices.result.devices.find(d=>d.device_number==='43').accounts[0].wecom_userid,'member_main');
   const lead={lead_id:9223372036854775807n,phone:'13800138000',wecom_corp_id:'ww_fixture',wecom_userid:'member_main'};
   assert.equal((await cpsCall(ROUTES.dispatch,{...lead,lead_id:9223372036854775808n})).code,2003);assert.equal(cpsStore.snapshot().leads.length,0);
   assert.equal((await cpsCall(ROUTES.dispatch,lead)).success,true);assert.equal((await cpsCall(ROUTES.dispatch,lead)).success,true);
@@ -350,41 +372,69 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
     const result=await response.json();assert.equal(response.status,200);exchange.push({endpoint,code:result.code,success:result.success});return result;
   };
   const all=(await documentCall(docPaths.devices,{online_only:false})).result;
-  assert.equal(all.total,11);
+  assert.equal(all.total,inventoryTotal);
   for(const m of singleMembers){const d=all.devices.find(d=>d.device_number===m.deviceNumber);assert.equal(d.available,true);assert.deepEqual(d.accounts.map(a=>[a.wecom_phone,a.app_slot]),[[m.wecom_phone,'main']]);}
-  assert.ok(all.devices.filter(d=>!['200','202'].includes(d.device_number)).every(d=>d.accounts.length===0),'other app account mappings remain private');
+  assert.ok(all.devices.filter(d=>!singleNumbers.includes(d.device_number)).every(d=>d.accounts.length===0),'other app account mappings remain private');
   const mainLead=(id,number,phone='13800138000')=>({lead_id:id,phone,wecom_phone:singleMembers.find(m=>m.deviceNumber===number).wecom_phone,wecom_corp_id:'ww_document_fixture',wecom_userid:'member_'+number});
-  const a=mainLead(1000200,'200'),b=mainLead(1000202,'202');
-  const accepted=await Promise.all([documentCall(docPaths.dispatch,a),documentCall(docPaths.dispatch,a),documentCall(docPaths.dispatch,b)]);assert.ok(accepted.every(r=>r.success));
+  const a=mainLead(1000200,'200'),b=mainLead(1000202,'202'),c=mainLead(1000201,thirdDeviceNumber);
+  const accepted=await Promise.all([documentCall(docPaths.dispatch,a),documentCall(docPaths.dispatch,a),documentCall(docPaths.dispatch,b),documentCall(docPaths.dispatch,c)]);assert.ok(accepted.every(r=>r.success));
   await cpsService.tick();
-  const ownLeads=()=>cpsStore.snapshot().leads.filter(l=>l.appId==='fixture_single_main');assert.equal(ownLeads().length,2);
-  const busy=(await documentCall(docPaths.devices,{})).result.devices.filter(d=>['200','202'].includes(d.device_number));assert.ok(busy.every(d=>d.busy&&!d.available));
+  const ownLeads=()=>cpsStore.snapshot().leads.filter(l=>l.appId==='fixture_single_main');assert.equal(ownLeads().length,3);
+  const runningInventory=(await documentCall(docPaths.devices,{})).result;
+  assert.deepEqual(runningInventory.capacity,{limit:3,active:3,remaining:0});
+  const busy=runningInventory.devices.filter(d=>singleNumbers.includes(d.device_number));
+  assert.equal(busy.length,3);assert.ok(busy.every(d=>d.busy&&!d.available));
+  const fourth=await request('POST',route,admin,{...input,deviceId:'adb:'+pool['23'].serial,requestId:'request_capacity_001'},429);
+  assert.deepEqual(fourth,{error:'wecom_preview_capacity_full',limit:3});
+  assert.equal((await documentCall(docPaths.dispatch,a)).success,true);
   assert.equal((await documentCall(docPaths.dispatch,mainLead(1000299,'200','13800138099'))).code,2003);
-  const picked=[];for(let i=0;i<2;i++){const task=(await request('GET',cpsPoll,agent)).task;assert.equal(task.type,'wecom_customer_preview');assert.equal(task.payload.androidUser,0);assert.equal(task.payload.appSlot,'main');assert.equal(task.payload.requireRemarkPhone,true);picked.push(task);}
-  assert.deepEqual(picked.map(t=>t.payload.deviceNumber).sort(),['200','202']);
-  const task200=picked.find(t=>t.payload.deviceNumber==='200'),task202=picked.find(t=>t.payload.deviceNumber==='202');
+  const picked=[];for(let i=0;i<3;i++){const task=(await request('GET',cpsPoll,agent)).task;assert.equal(task.type,'wecom_customer_preview');assert.equal(task.payload.androidUser,0);assert.equal(task.payload.appSlot,'main');assert.equal(task.payload.requireRemarkPhone,true);picked.push(task);}
+  assert.deepEqual(picked.map(t=>t.payload.deviceNumber).sort(),singleNumbers);
+  const task200=picked.find(t=>t.payload.deviceNumber==='200'),thirdTask=picked.find(t=>t.payload.deviceNumber===thirdDeviceNumber),task202=picked.find(t=>t.payload.deviceNumber==='202');
   assert.equal(task200.payload.remarkName,'1000200');assert.equal(task200.payload.description,'leadId:1000200');assert.equal(task200.payload.phoneNumber,a.phone);
   await request('POST',`/api/v1/windows-agents/fixture-agent/wecom-preview-tasks/${task200.taskId}/send-claim`,agent,{},201);
   await request('POST',`/api/v1/windows-agent-tasks/${task200.taskId}/status`,agent,{status:'succeeded',result:{previewStatus:'send_attempted',previewCode:'invitation_click_issued_delivery_unknown',invitationSent:null,sendStatus:'unknown',remarkSaveStatus:'confirmed',remarkPhoneSet:true,invitationRequestConfirmed:true,invitationRequestProof:'wecom_system_dialog_v1'}});
   await request('POST',`/api/v1/windows-agent-tasks/${task202.taskId}/status`,agent,{status:'failed',result:{previewStatus:'blocked',previewCode:'already_contact',invitationSent:false,sendStatus:'not_attempted',remarkSaveStatus:'not_attempted'}});
+  await request('POST',`/api/v1/windows-agent-tasks/${thirdTask.taskId}/status`,agent,{status:'failed',result:{previewStatus:'blocked',previewCode:'already_contact',invitationSent:false,sendStatus:'not_attempted',remarkSaveStatus:'not_attempted'}});
   cpsNow+=2001;await cpsService.tick();await cpsService.tick();
-  const ownCallbacks=()=>callbackRows.filter(r=>r.app_id==='fixture_single_main');assert.equal(ownCallbacks().length,2);
+  const ownCallbacks=()=>callbackRows.filter(r=>r.app_id==='fixture_single_main');assert.equal(ownCallbacks().length,3);
   assert.equal(ownLeads().find(l=>l.leadId==='1000200').stage,'callback_pending');
-  cpsNow+=5000;await cpsService.tick();assert.equal(ownCallbacks().length,3);assert.ok(ownLeads().every(l=>l.stage==='completed'));
+  cpsNow+=5000;await cpsService.tick();assert.equal(ownCallbacks().length,4);assert.ok(ownLeads().every(l=>l.stage==='completed'));
   const retryCallbacks=ownCallbacks().filter(r=>String(r.lead_id)==='1000200');assert.equal(retryCallbacks.length,2);assert.notEqual(retryCallbacks[0].nonce,retryCallbacks[1].nonce);
   for(const callback of ownCallbacks())assert.equal(callerSign(callback),callback.sign);
   assert.equal(retryCallbacks[1].result,'success');assert.equal(retryCallbacks[1].remark_phone_set,true);assert.equal(ownCallbacks().find(r=>String(r.lead_id)==='1000202').result,'duplicate');
   const originalJobs=ownLeads().map(l=>l.jobId);assert.equal((await documentCall(docPaths.dispatch,a)).success,true);await cpsService.tick();assert.deepEqual(ownLeads().map(l=>l.jobId),originalJobs);
   await request('GET',cpsPoll,agent); // Restore the full capability after the legacy verification fixture's narrower poll.
-  const after=(await documentCall(docPaths.devices,{})).result.devices;assert.ok(after.filter(d=>['200','202'].includes(d.device_number)).every(d=>d.available&&!d.busy),JSON.stringify(after.filter(d=>['200','202'].includes(d.device_number)).map(d=>({number:d.device_number,available:d.available,busy:d.busy,reason:d.unavailable_reason}))));
+  const after=(await documentCall(docPaths.devices,{})).result.devices;assert.ok(after.filter(d=>singleNumbers.includes(d.device_number)).every(d=>d.available&&!d.busy));
   const attentionLead=mainLead(1000300,'200','13800138300');assert.equal((await documentCall(docPaths.dispatch,attentionLead)).success,true);await cpsService.tick();
   const interrupted=(await request('GET',cpsPoll,agent)).task;assert.equal(interrupted.payload.deviceNumber,'200');
-  await request('POST',`/api/v1/windows-agent-tasks/${interrupted.taskId}/status`,agent,{status:'failed',result:{previewStatus:'blocked',previewCode:'ambiguous_or_missing_element',invitationSent:false,sendStatus:'not_attempted',remarkSaveStatus:'not_attempted'}});
+  await request('POST',`/api/v1/windows-agent-tasks/${interrupted.taskId}/status`,agent,{status:'failed',result:{previewStatus:'blocked',previewCode:'poco_already_running',invitationSent:false,sendStatus:'not_attempted',remarkSaveStatus:'not_attempted'}});
   cpsNow+=2001;await cpsService.tick();await cpsService.tick();
-  const attention=ownLeads().find(l=>l.leadId==='1000300');assert.equal(attention.stage,'needs_attention');assert.equal(attention.error,'ambiguous_or_missing_element');assert.equal(ownCallbacks().length,3,'ordinary failure is never disguised as success or frequency');
-  assert.equal((await documentCall(docPaths.dispatch,attentionLead)).success,true);await cpsService.tick();assert.equal(ownLeads().length,3);assert.equal(ownLeads().find(l=>l.leadId==='1000300').jobId,attention.jobId);
-  await request('GET',cpsPoll,agent);const recovered=(await documentCall(docPaths.devices,{})).result.devices.find(d=>d.device_number==='200');assert.equal(recovered.busy,false);assert.equal(recovered.available,true);
+  const attention=ownLeads().find(l=>l.leadId==='1000300');assert.equal(attention.stage,'needs_attention');assert.equal(attention.error,'poco_already_running');assert.equal(ownCallbacks().length,4,'ordinary failure is never disguised as success or frequency');
+  assert.equal((await documentCall(docPaths.dispatch,attentionLead)).success,true);await cpsService.tick();assert.equal(ownLeads().length,4);assert.equal(ownLeads().find(l=>l.leadId==='1000300').jobId,attention.jobId);
+  await request('GET',cpsPoll,agent);
+  const blocked = (await documentCall(docPaths.devices, {})).result.devices.find(d => d.device_number === '200');
+  assert.equal(blocked.available, false);
+  assert.equal(blocked.busy, false);
+  assert.equal(blocked.accounts[0].unavailable_reason, 'wecom_poco_unavailable');
+  assert.equal((await documentCall(docPaths.dispatch, mainLead(1000301, '200', '13800008301'))).code, 2003);
+  const rejected = await request('POST', route, admin, {...input, deviceId: 'adb:'+pool['200'].serial, requestId: 'request_poco_blocked_001'}, 409);
+  assert.equal(rejected.error, 'wecom_poco_unavailable');
+  const readerRoute = '/api/v1/windows-agents/fixture-agent/wecom-reader-readiness';
+  await request('GET', readerRoute, user, undefined, 401);
+  const check = (await request('GET', readerRoute, agent)).probe;
+  assert.equal(check.serial, pool['200'].serial);
+  await request('POST', readerRoute, agent, { probeId: check.probeId, readersAbsent: false });
+  assert.equal((await documentCall(docPaths.devices, {})).result.devices.find(d => d.device_number === '200').available, false);
+  const fresh = (await request('GET', readerRoute, agent)).probe;
+  await request('POST', readerRoute, agent, { probeId: check.probeId, readersAbsent: true }, 409);
+  await request('POST', readerRoute, agent, { probeId: fresh.probeId, readersAbsent: true });
+  const recovered = (await documentCall(docPaths.devices, {})).result.devices.find(d => d.device_number === '200');
+  assert.equal(recovered.busy, false);
+  assert.equal(recovered.available, true);
+  await cpsService.tick();
+  assert.equal((await request('GET', cpsPoll, agent)).task, null, 'readiness proof never replays the original lead');
   assert.deepEqual((await request('GET','/api/v1/device-locks',admin)).locks.filter(l=>l.deviceId==='adb:'+pool['59'].serial&&l.status==='active'),locksBefore);
-  t.diagnostic(JSON.stringify({contract:'CPS-v0.4-single-account',exchanges:exchange,executionAccounts:2,physicalTasks:3,mainAndroidUser:0,duplicateDispatchReused:true,callbackAttempts:3,callback500RetriedOnlyNotification:true,ordinaryFailurePreserved:true,phoneReleasedAfterFailure:true,lookupLockPreserved:true,syntheticAgent:true,realInvitations:0}));
+  t.diagnostic(JSON.stringify({contract:'CPS-v0.4-single-account',exchanges:exchange,executionAccounts:3,physicalTasks:4,mainAndroidUser:0,duplicateDispatchReused:true,callbackAttempts:4,callback500RetriedOnlyNotification:true,ordinaryFailurePreserved:true,phoneReleasedAfterFailure:true,lookupLockPreserved:true,syntheticAgent:true,realInvitations:0}));
   }
 });

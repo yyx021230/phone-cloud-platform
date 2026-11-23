@@ -26,14 +26,17 @@ def validate_remark_input(request):
 NAME_ID = "com.tencent.wework:id/d0y"
 DESCRIPTION_ID = "com.tencent.wework:id/czj"
 BACK_ID = "com.tencent.wework:id/ns5"
-# Five-editor layouts observed on 67, 157 (5.0.12), and 59 (5.0.9).
+V2156A_REMARK_LAYOUT = ("com.tencent.wework:id/d6g", "com.tencent.wework:id/d51", "com.tencent.wework:id/o6d")
+V2156A_COMPANY_ID = "com.tencent.wework:id/dfc"
+# Five-editor layouts observed on the fleet and on V2156A (5.0.13, build 86360).
 # Never combine IDs from different observed layouts.
 REMARK_LAYOUTS = ((NAME_ID, DESCRIPTION_ID, BACK_ID),
                   ("com.tencent.wework:id/d67", "com.tencent.wework:id/d4r", "com.tencent.wework:id/o62"),
                   ("com.tencent.wework:id/d0r", "com.tencent.wework:id/czc", "com.tencent.wework:id/nr7"),
                   ("com.tencent.wework:id/d0s", "com.tencent.wework:id/czd", "com.tencent.wework:id/nr_"),
                   ("com.tencent.wework:id/cqe", "com.tencent.wework:id/cp0", "com.tencent.wework:id/n24"),
-                  ("com.tencent.wework:id/cu1", "com.tencent.wework:id/csm", "com.tencent.wework:id/nc9"))
+                  ("com.tencent.wework:id/cu1", "com.tencent.wework:id/csm", "com.tencent.wework:id/nc9"),
+                  V2156A_REMARK_LAYOUT)
 REMARK_ACTIONS = ("open_remark", "fill_remark", "fill_description", "save_remark", "close_remark")
 EMPTY_VALUES = {NAME_ID: ("", "备注名"), DESCRIPTION_ID: ("", "添加更多备注信息")}
 DEFAULTS = {NAME_ID: DEFAULT_REMARK, DESCRIPTION_ID: DEFAULT_DESCRIPTION}
@@ -54,12 +57,19 @@ def values(screen):
 
 
 def remark_layout(screen):
-    if not all(screen.has(v) for v in ("设置备注和描述", "备注名", "企业", "电话", "描述", "保存")):
+    if not all(screen.has(v) for v in ("设置备注和描述", "企业", "电话", "描述", "保存")):
         return None
     nodes = editors(screen)
     if len(nodes) != 5 or not all(n.enabled for n in nodes):
         return None
-    layouts = [layout for layout in REMARK_LAYOUTS
+    if screen.has("备注名"):
+        candidates = REMARK_LAYOUTS
+    elif sum(n.name == V2156A_COMPANY_ID for n in nodes) == 1:
+        # V2156A can scroll the name label out of view while editing the description.
+        candidates = (V2156A_REMARK_LAYOUT,)
+    else:
+        return None
+    layouts = [layout for layout in candidates
                if all(sum(n.name == key for n in nodes) == 1 for key in layout[:2])
                and not any(n.name in DEFAULTS and n.name not in layout[:2] for n in nodes)]
     return layouts[0] if len(layouts) == 1 else None
@@ -164,6 +174,10 @@ class _RemarkingDriver:
         guard=getattr(self.driver,'guard_input_observation',None)
         if guard is not None:guard()
 
+    def home_activity_proof(self, screen):
+        prove_home = getattr(self.driver, "home_activity_proof", None)
+        return prove_home(screen) if prove_home is not None else None
+
     def observe_input_change(self,before,after):
         observe=getattr(self.driver,'observe_input_change',None)
         if observe is not None:observe(before,after)
@@ -175,6 +189,7 @@ class _RemarkingDriver:
     def read_until(self, predicate, check_budget):
         reads = 0
         stable = None
+        returned_home = None
         while reads < 30:
             check_budget()
             screen = self.driver.snapshot()
@@ -182,11 +197,16 @@ class _RemarkingDriver:
             w.guard(screen)
             if w.is_observed_progress(screen):
                 stable = None
+                returned_home = None
                 self.sleep(.25)
                 continue
             reads += 1
             if screen.has(w.SEND):
                 raise w.StopPreview("unexpected_send_page")
+            home = self.home_activity_proof(screen)
+            if home is not None and home == returned_home:
+                raise w.StopPreview("wecom_remark_interrupted_by_home")
+            returned_home = home
             if predicate(screen):
                 if stable == screen:
                     return screen

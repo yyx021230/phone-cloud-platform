@@ -273,3 +273,20 @@ test('future-but-valid timestamp cannot replay after the nominal five-minute non
   assert.equal((await f.service.handle('POST',ROUTES.devices,raw)).body.success,true);f.advance(300001);
   assert.equal((await f.service.handle('POST',ROUTES.devices,raw)).body.code,1003);
 });
+
+test('upgrading acknowledgement support never replays an existing unknown send',async t=>{
+  const f=await fixture(t);await f.service.handle('POST',ROUTES.dispatch,f.signed(business()));await f.service.tick();
+  Object.assign(f.task(),{status:'succeeded',result:{code:'invitation_click_issued_delivery_unknown',sendStatus:'unknown',invitationSent:null,remarkPhoneSet:true,remarkSaveStatus:'confirmed'}});
+  f.advance(2000);await f.service.tick();
+  const original=structuredClone(f.store.snapshot().leads[0]),recipient=structuredClone(f.store.snapshot().recipients[0]);
+  assert.equal(original.stage,'needs_attention');await f.close();
+  const store=await createStore({file:path.join(f.dir,'journal.json')});let callbacks=0;
+  const restarted=createService({store,clients:f.clients,platform:f.platform,clock:f.now,fetchImpl:async()=>{callbacks++;throw Error('must not call back old unknown');}});
+  try{
+    await restarted.initialize();assert.equal((await restarted.handle('POST',ROUTES.dispatch,f.signed(business()))).body.success,true);
+    await restarted.tick();await restarted.tick();
+    assert.deepEqual(store.snapshot().leads[0],original);assert.deepEqual(store.snapshot().recipients[0],recipient);
+    assert.equal(f.submissions.length,1);assert.equal(callbacks,0);
+    assert.equal((await restarted.handle('POST',ROUTES.dispatch,f.signed(business(2n)))).body.code,2003);
+  }finally{await restarted.close();}
+});

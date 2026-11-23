@@ -1,5 +1,5 @@
 // Opt-in real local PG transaction. No production/default DATABASE_URL fallback.
-import {persistWecomRecovery} from './wecom-recovery-postgres.mjs';
+import {persistWecomRecovery,wecomCleanupRequiresReadback} from './wecom-recovery-postgres.mjs';
 import test from 'node:test';import assert from 'node:assert/strict';import pg from 'pg';import {randomUUID} from 'node:crypto';
 import {recoveryFixture} from './wecom-preinput-recovery-fixture.mjs';import {createPostgresRepositories} from './postgres-repositories.mjs';import {createWecomCleanupService} from './wecom-cleanup-service.mjs';import {createWecomCausalClock} from './wecom-causal-clock.mjs';
 const url=process.env.WECOM_RECOVERY_TEST_DATABASE_URL;
@@ -37,4 +37,46 @@ test('real PG rollback, original history, other-phone sentinel, lost commit repl
  assert.deepEqual((await pool.query("SELECT data FROM phone_cloud_automation_jobs WHERE job_id='job'")).rows[0].data,original[1]);
  assert.deepEqual((await pool.query("SELECT data FROM phone_cloud_device_locks WHERE lock_id='other-phone'")).rows[0].data,sentinel);
  assert.equal((await pool.query('SELECT count(*)::int AS n FROM phone_cloud_device_locks')).rows[0].n,3);
+});
+
+test('real PG worker exit rejects stale writes and releases both locks without altering the job', { skip: !url }, async t => {
+  const parsed = new URL(url);
+  assert.ok(['localhost','127.0.0.1','[::1]'].includes(parsed.hostname));
+  assert.equal(parsed.pathname, '/pc_wecom_recovery_test');
+  const schema = 'wecom_exit_' + randomUUID().replaceAll('-', '');
+  const control = new pg.Client({ connectionString: url });
+  await control.connect();
+  await control.query('CREATE SCHEMA ' + schema);
+  const pool = new pg.Pool({ connectionString: url, options: '-c search_path=' + schema, max: 2 });
+  t.after(async () => {
+    await pool.end();
+    await control.query('DROP SCHEMA ' + schema + ' CASCADE');
+    await control.end();
+  });
+  await pool.query(`CREATE TABLE phone_cloud_device_locks(lock_id text PRIMARY KEY,device_id text,status text,expires_at timestamptz,data jsonb);
+    CREATE TABLE phone_cloud_automation_jobs(job_id text PRIMARY KEY,device_id text,user_id text,kind text,status text,created_at timestamptz,updated_at timestamptz,data jsonb)`);
+  const repos = createPostgresRepositories({ getPool: async () => pool });
+  const f = recoveryFixture({ persist: async bundle => {
+    assert.equal(wecomCleanupRequiresReadback(bundle), true);
+    await persistWecomRecovery({ bundle, repos, getPool: async () => pool });
+  } });
+  const now = '2026-11-03T09:00:00.000Z';
+  f.original.status = 'active';
+  f.lock.updatedAt = '2099-01-01T00:00:00.000Z';
+  f.lock.physicalCleanup.phase = 'awaiting_verification';
+  f.lock.physicalCleanup.hostClosedAt = now;
+  f.lock.physicalCleanup.hosts = [{ role:'reader', pid:100 }];
+  f.lock.physicalCleanup.causal = { protocol:'wecom-causal-v1', bootstrap:{ bindingNonce:f.binding.nonce } };
+  const reconcile = () => f.service.reconcile(f.binding.agentId, { releaseOnWorkerExit: true });
+  await repos.persistTaskMutation({ automationJob: f.job, deviceLock: f.lock, deviceLocks: [f.original] });
+  await assert.rejects(reconcile(), /storage_unavailable/);
+  assert.equal(f.lock.status, 'cleanup_pending');
+  assert.equal(f.original.status, 'active');
+  const staleRows = await pool.query('SELECT status FROM phone_cloud_device_locks ORDER BY lock_id');
+  assert.deepEqual(staleRows.rows.map(r => r.status), ['cleanup_pending', 'active']);
+  await pool.query("UPDATE phone_cloud_device_locks SET data=jsonb_set(data,'{updatedAt}',to_jsonb($1::text)) WHERE lock_id=$2", [now, f.lock.lockId]);
+  assert.equal((await reconcile()).released, true);
+  const rows = await pool.query('SELECT status FROM phone_cloud_device_locks ORDER BY lock_id');
+  assert.deepEqual(rows.rows.map(r => r.status), ['released', 'released']);
+  assert.deepEqual((await pool.query('SELECT data FROM phone_cloud_automation_jobs WHERE job_id=$1', [f.job.jobId])).rows[0].data, f.job);
 });

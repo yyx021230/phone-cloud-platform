@@ -8,7 +8,7 @@ export function createPlatform({baseUrl,token,fetchImpl=fetch,mode='preview'}={}
     let response,data;
     try {response=await fetchImpl(new URL(route,base),{method,redirect:'error',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(input===undefined?{}:{body:JSON.stringify(input)}),signal:AbortSignal.timeout(5000)});const raw=await bounded(response);data=JSON.parse(raw);}
     catch{throw Error('cps_platform_outcome_unknown');}
-    if(!response.ok){const noAdmission=[409,429].includes(response.status)&&['device_busy','wecom_cleanup_pending','wecom_preview_capacity_full','device_not_available'].includes(data.error);
+    if(!response.ok){const noAdmission=[409,429].includes(response.status)&&['device_busy','wecom_cleanup_pending','wecom_poco_unavailable','wecom_preview_capacity_full','device_not_available'].includes(data.error);
       throw Object.assign(Error('cps_platform_request_rejected'),{noAdmission});}return data;
   }
   return {mode,

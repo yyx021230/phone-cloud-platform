@@ -1,6 +1,7 @@
 import { wecomExecution } from './wecom-diagnostics.mjs';
 
 const groups = [
+  ['transport', ['invitation_observer_not_ready_no_send'], '发送前的结果观察器未就绪，本次未点击发送', '核对原任务的读取通道及设备状态；保留原记录，不能直接重放。'],
   ['result_unconfirmed', ['wecom_search_returned_without_result'], '企微搜索后返回搜索页，未确认客户结果', '核对这台手机的网络和企微搜索状态，保留原任务；不自动重查、保存或发送。'],
   ['page_compatibility', ['system_overlay_interrupted'], '系统通知栏或快捷设置遮挡了企微', '收起系统面板后核对原任务；不自动关闭面板或重新提交。'],
   ['configuration', ['wecom_rpc_session_context_unconfirmed'], '本任务的本地读取连接绑定未通过核对', '核对原任务的读取通道，不换ADB入口或重试未知操作。'],
@@ -15,7 +16,7 @@ const groups = [
   ['business_stop', ['already_contact'], '该账户已添加此客户', '无需重新添加；这不是本次发送成功。'],
   ['business_stop', ['not_found'], '本次未找到匹配客户', '核对客户号码及手机搜索结果。'],
   ['cleanup', ['preview_cleanup_unconfirmed', 'wecom_cleanup_bootstrap_unconfirmed'], '任务工具清理尚未确认', '保留原任务和单机占用，等待运维核对清理；不要直接清锁或再次运行。'],
-  ['result_unconfirmed', ['remark_persistence_unconfirmed', 'remark_persistence_unstable', 'remark_readback_mismatch', 'invitation_claim_unconfirmed_no_retry', 'invitation_local_claim_exists_no_retry', 'wecom_invitation_already_claimed_no_retry', 'invitation_click_issued_delivery_unknown', 'invitation_outcome_unknown_no_retry'], '备注保存或邀请状态需要核对', '查看原任务及该账户的实际结果，不能自动再次保存或发送。'],
+  ['result_unconfirmed', ['remark_persistence_unconfirmed', 'remark_persistence_unstable', 'remark_readback_mismatch', 'invitation_claim_unconfirmed_no_retry', 'invitation_local_claim_exists_no_retry', 'wecom_invitation_already_claimed_no_retry', 'invitation_click_issued_delivery_unknown', 'invitation_outcome_unknown_no_retry', 'invitation_observer_close_unconfirmed'], '备注保存或邀请状态需要核对', '查看原任务及该账户的实际结果，不能自动再次保存或发送。'],
   ['page_compatibility', ['ambiguous_or_missing_element', 'element_changed_before_action', 'element_has_no_stable_selector', 'page_changed_before_action', 'home_navigation_page_changed', 'unsupported_start_page', 'unrecognized_phone_input', 'phone_readback_mismatch', 'search_input_not_empty', 'preview_target_unverified', 'wrong_foreground_app', 'unexpected_send_page', 'invitation_element_changed', 'invitation_element_missing', 'invitation_page_changed', 'invitation_page_unstable', 'invitation_result_already_present', 'remark_fields_changed', 'remark_phone_not_verified', 'invalid_remark_context', 'system_overlay_changed_before_action', 'system_overlay_dismissal_not_confirmed'], '页面结构、目标或前台状态未通过核对', '查看失败阶段和这台手机的当前页面，由脚本维护人员核对适配；不要盲点或重放。'],
   ['timeout', ['timeout', 'screen_prepare_timeout', 'screen_wake_not_confirmed', 'device_unlock_not_confirmed', 'wecom_launch_not_ready', 'home_navigation_timeout', 'preview_phase_timeout', 'observation_budget_exhausted', 'remark_observation_budget_exhausted', 'poco_not_ready', 'wecom_preview_worker_timeout_no_replay', 'task_expired'], '本阶段等待超时或组件未就绪', '结合失败阶段核对手机和原任务结果，不自动重跑或放宽超时。'],
 ];

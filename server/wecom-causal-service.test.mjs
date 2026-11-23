@@ -5,17 +5,17 @@ import {createWecomCausalClock} from "./wecom-causal-clock.mjs";
 import {createWecomCleanupObligation,WECOM_PACKAGES} from "./wecom-physical-cleanup.mjs";
 import {syntheticHostTime} from "./wecom-cleanup-fixture.mjs";
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
-function fixture(offset=0,providedClock=null){
+function fixture(offset=0,providedClock=null,releaseOnWorkerExit=false,serial="synthetic"){
   let mono=0n,wall=Date.parse("2026-11-03T00:00:00.000Z"),n=0,clockId=0,writer=async()=>{};
-  const device={deviceId:"adb:synthetic",adb:{serial:"synthetic",agentId:"fixture-agent"}};
-  const job={jobId:"job-one",kind:"wecom_customer_preview",lockId:"lock-one",windowsTaskId:"task-one",userId:"owner",deviceId:device.deviceId,adbSerial:"synthetic",agentId:"fixture-agent",status:"queued",wecomMode:"preview",wecomAppSlot:"main",wecomAndroidUser:0,phoneNumber:"13900000000",wecomRemarkName:"测试客户",wecomDescription:"接口联调测试"};
-  const task={taskId:"task-one",type:job.kind,status:"queued",deviceId:device.deviceId,adbSerial:"synthetic",agentId:"fixture-agent",payload:{automationJobId:job.jobId,phoneNumber:job.phoneNumber,remarkName:job.wecomRemarkName,description:job.wecomDescription,appSlot:"main",androidUser:0,mode:"preview"}};
+  const device={deviceId:`adb:${serial}`,adb:{serial,agentId:"fixture-agent"}};
+  const job={jobId:`job-${serial}`,kind:"wecom_customer_preview",lockId:`lock-${serial}`,windowsTaskId:`task-${serial}`,userId:"owner",deviceId:device.deviceId,adbSerial:serial,agentId:"fixture-agent",status:"queued",wecomMode:"preview",wecomAppSlot:"main",wecomAndroidUser:0,phoneNumber:"13000009807",wecomRemarkName:"测试客户",wecomDescription:"接口联调测试"};
+  const task={taskId:job.windowsTaskId,type:job.kind,status:"queued",deviceId:device.deviceId,adbSerial:serial,agentId:"fixture-agent",payload:{automationJobId:job.jobId,phoneNumber:job.phoneNumber,remarkName:job.wecomRemarkName,description:job.wecomDescription,appSlot:"main",androidUser:0,mode:"preview"}};
   const businessLock={lockId:job.lockId,deviceId:device.deviceId,taskId:job.jobId,lockType:job.kind,status:"active",ownerUserId:job.userId,expiresAt:new Date(wall+300000).toISOString()};
   const state={devices:[device],automationJobs:[job],windowsTasks:[task],deviceLocks:[businessLock]},saved=[];
   const clock=providedClock||createWecomCausalClock({mono:()=>mono,id:()=>`clock-${++clockId}`,epoch:"epoch-one"});
-  const options={state,now:()=>wall,id:()=>`fixture-${++n}`,persist:async bundle=>{saved.push(structuredClone(bundle));await writer(bundle);}};
+  const options={state,now:()=>wall,id:()=>`fixture-${serial}-${++n}`,persist:async bundle=>{saved.push(structuredClone(bundle));await writer(bundle);}};
   const service=createWecomCleanupService({...options,clock});service.bindBusinessLease(service.beginBusinessLease(),task,job,businessLock);
-  task.status="running";const lock=service.createObligation(task,job,device);state.deviceLocks.unshift(lock);task.payload.physicalCleanup=structuredClone(lock.physicalCleanup.binding);job.status="running";
+  task.status="running";const lock=service.createObligation(task,job,device,{releaseOnWorkerExit});state.deviceLocks.unshift(lock);task.payload.physicalCleanup=structuredClone(lock.physicalCleanup.binding);job.status="running";
   const binding=structuredClone(lock.physicalCleanup.binding),bootstrap={protocol:"wecom-causal-v1",bindingNonce:binding.nonce,pipeNonce:"b".repeat(48)};
   const hosts=[{role:"reader",pid:123,...syntheticHostTime(wall+offset),machineId:"a".repeat(64)}];
   const close={binding,hosts,bootstrap,observedAt:new Date(wall-offset).toISOString(),exited:true,observerMachineId:hosts[0].machineId};
@@ -63,4 +63,95 @@ test("repeated normally completed service lifecycles do not accumulate clock ent
   for(let i=0;i<100;i++){
     const f=fixture(0,clock),r=await f.ready();await f.call("proof",f.proof(r));assert.equal(clock.counts().leases,0);assert.equal(clock.counts().challenges,0);assert.equal(clock.counts().marks,0);
   }
+});
+
+test("worker-close releases only the physical fence and a normal terminal releases the business lease",async()=>{
+  const f=fixture(0,null,true);
+  await f.call("host",{binding:f.binding,hosts:f.hosts,bootstrap:f.bootstrap});
+  assert.equal(f.service.originalReady(f.task),true);
+  await f.call("host-closed",f.close);
+  assert.equal(f.service.pending(f.task.deviceId),null);
+  assert.equal(f.service.originalReady(f.task),false);
+  assert.equal(f.businessLock.status,"active");
+  assert.equal(f.clock.counts().leases,1);
+  f.task.status=f.job.status="succeeded";f.businessLock.status="released";
+  f.service.retireClosedWorker(f.task);
+  assert.equal(f.clock.counts().leases,0);
+  assert.equal(f.lock.physicalCleanup.verification,null);
+  const fresh=createWecomCleanupService({...f.options,clock:createWecomCausalClock({epoch:"next-epoch"})});
+  assert.equal((await fresh.handle("fixture-agent",f.lock.lockId,"host-closed",f.close)).reused,true);
+  await assert.rejects(f.call("host-closed",{...f.close,hosts:[{...f.hosts[0],pid:456}]}),/host_unconfirmed/);
+});
+
+test("a lost close report can be recovered for an expired original bound worker",async()=>{
+  const f=fixture();
+  await f.call("host",{binding:f.binding,hosts:f.hosts,bootstrap:f.bootstrap});
+  await assert.rejects(f.call("recover-exit",f.close),/host_unconfirmed/);
+  f.advance(300000);
+  assert.equal(f.service.expireTask(f.task),true);
+  assert.equal(f.task.status,"failed");
+  assert.equal(f.service.exitCandidates("other").length,0);
+  assert.deepEqual(f.service.exitCandidates("fixture-agent"),[{binding:f.binding,hosts:f.hosts,bootstrap:f.bootstrap}]);
+  await assert.rejects(f.call("recover-exit",{...f.close,exited:false}),/host_unconfirmed/);
+  const before=structuredClone(f.job);
+  await f.call("recover-exit",f.close);
+  assert.deepEqual(f.job,before);
+  assert.equal(f.service.pending(f.task.deviceId),null);
+  assert.equal(f.businessLock.status,"released");
+  assert.equal(f.clock.counts().leases,0);
+});
+
+test("worker exit polling rotates through isolated phones when earlier processes remain unknown",async()=>{
+  const serials = ["first", "second", "third", "fourth", "fifth"];
+  const fixtures = serials.map(serial => fixture(0,null,true,serial));
+  for (const f of fixtures) {
+    await f.call("host",{binding:f.binding,hosts:f.hosts,bootstrap:f.bootstrap});
+    f.task.status=f.job.status="failed";
+    f.service.noteTerminal(f.task,f.job);
+  }
+  const state = Object.fromEntries(Object.keys(fixtures[0].state).map(key => [key, fixtures.flatMap(f => f.state[key])]));
+  const service = createWecomCleanupService({...fixtures[0].options,state});
+  const observed = () => service.exitCandidates("fixture-agent").map(c => c.binding.serial);
+  assert.deepEqual(observed(),["first","second"]);
+  assert.deepEqual(observed(),["third","fourth"]);
+  assert.deepEqual(observed(),["fifth","first"]);
+  assert.equal(service.exitCandidates("other").length,0);
+});
+
+test("an already closed legacy sender can release after its verifier failed",async()=>{
+  const f=fixture(),v=await f.ready();
+  assert.equal(await f.service.reconcile("fixture-agent",{releaseOnWorkerExit:true}),null);
+  await f.service.status(v.t,{status:"failed",result:{errorCode:"wecom_cleanup_proof_invalid"}});
+  f.task.status=f.job.status="succeeded";
+  f.job.wecomSendClaimAt=f.close.observedAt;
+  const before=structuredClone(f.job);
+  assert.deepEqual(await f.service.reconcile("fixture-agent",{releaseOnWorkerExit:true}),{ok:true,released:true});
+  assert.deepEqual(f.job,before);
+  assert.equal(v.t.status,"failed");
+  assert.equal(f.service.pending(f.task.deviceId),null);
+  assert.equal(f.clock.counts().leases,0);
+});
+
+test("a failed worker that never received host registration cannot keep the new fence",async()=>{
+  const f=fixture(0,null,true);
+  f.task.status=f.job.status="failed";
+  f.service.noteTerminal(f.task,f.job);
+  await assert.rejects(f.call("host",{binding:f.binding,hosts:f.hosts,bootstrap:f.bootstrap}),/host_unconfirmed/);
+  assert.deepEqual(await f.service.reconcile("fixture-agent",{releaseOnWorkerExit:true}),{ok:true,released:true});
+  assert.equal(f.service.pending(f.task.deviceId),null);
+});
+
+test("a failed durable worker-exit write keeps the phone fenced",async()=>{
+  const f=fixture(0,null,true);
+  await f.call("host",{binding:f.binding,hosts:f.hosts,bootstrap:f.bootstrap});
+  f.task.status=f.job.status="failed";
+  const gate=deferred(),entered=deferred();
+  f.write(async()=>{entered.resolve();await gate.promise;throw Error("storage down");});
+  const closing=f.call("host-closed",f.close);
+  await entered.promise;
+  assert.equal(f.service.pending(f.task.deviceId).status,"cleanup_pending");
+  assert.equal(f.service.canPick({deviceId:f.task.deviceId,type:"alipay_name_query"}),false);
+  gate.resolve();
+  await assert.rejects(closing,/storage_unavailable/);
+  assert.equal(f.businessLock.status,"active");
 });

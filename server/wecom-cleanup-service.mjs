@@ -17,8 +17,9 @@ const exact = (body, keys) => body && typeof body === "object" && !Array.isArray
 
 // The injected persistence policy owns either the existing JSON checkpoint or
 // the existing PostgreSQL transaction. No new database table is introduced.
-export function createWecomCleanupService({ state, persist, conflict = () => false, now = Date.now, id = randomUUID, clock = createWecomCausalClock() }) {
+export function createWecomCleanupService({ state, persist, conflict = () => false, onBusinessRelease = () => {}, now = Date.now, id = randomUUID, clock = createWecomCausalClock() }) {
   const queues = new Map(), committing = new Map(), checkpointFences = new Map();
+  const exitCursors = new Map();
   function businessScope(task,job,lock) {
     if(!task||!job||!lock||task.type!=="wecom_customer_preview"||job.kind!==task.type
       ||task.payload?.automationJobId!==job.jobId||job.windowsTaskId!==task.taskId||job.lockId!==lock.lockId
@@ -42,10 +43,12 @@ export function createWecomCleanupService({ state, persist, conflict = () => fal
     const job=state.automationJobs.find(j=>j.jobId===lock.taskId&&j.lockId===lock.lockId),task=state.windowsTasks.find(t=>t.taskId===job?.windowsTaskId);
     return job?.wecomCausalLease||task?.payload?.wecomCausalLease?businessLeaseState(task):null;
   }
-  function createObligation(task,job,device){
+  function createObligation(task,job,device,{releaseOnWorkerExit=false}={}){
     if(task?.status!=="running"||businessRemaining(task)<=3000)fail("causal_context_unconfirmed");
     const lock=createWecomCleanupObligation(task,job,device,{now:now(),id});
-    lock.physicalCleanup.causal={protocol:WECOM_CAUSAL_PROTOCOL,serverEpoch:clock.epoch,businessLease:structuredClone(task.payload.wecomCausalLease)};return lock;
+    lock.physicalCleanup.causal={protocol:WECOM_CAUSAL_PROTOCOL,serverEpoch:clock.epoch,businessLease:structuredClone(task.payload.wecomCausalLease)};
+    if (releaseOnWorkerExit) lock.physicalCleanup.releaseOnWorkerExit = true;
+    return lock;
   }
   const verificationScope=lock=>{const v=lock.physicalCleanup.verification;return {binding:lock.physicalCleanup.binding,verificationId:v.verificationId,verificationNonce:v.verificationNonce,verificationTaskId:v.verificationTaskId};};
   function verificationLeaseState(lock){try{if(lock.physicalCleanup.causal.serverEpoch!==clock.epoch)return {known:false,remainingMs:0};return {known:true,remainingMs:clock.remaining(lock.physicalCleanup.verification.causalLease,verificationScope(lock))};}catch{return {known:false,remainingMs:0};}}
@@ -132,6 +135,76 @@ export function createWecomCleanupService({ state, persist, conflict = () => fal
       clock.retire(duty.causal.businessLease,businessScope(task,job,original));
     }catch{}
   }
+  function retireClosedWorker(task, lock = state.deviceLocks.find(l =>
+    l.releaseReason === "wecom_worker_exited" && l.physicalCleanup?.binding?.originalTaskId === task?.taskId)) {
+    if (!terminal(task?.status) || lock?.status !== "released" || committing.has(lock.deviceId)) return;
+    const duty = lock.physicalCleanup;
+    if (duty.verification) {
+      try { clock.retire(duty.verification.causalLease, verificationScope(lock)); } catch {}
+    }
+    const { job } = execution(lock);
+    const original = state.deviceLocks.find(l => l.lockId === duty.originalLockId);
+    if (original?.status === "active") return;
+    try { clock.retire(duty.causal.businessLease, businessScope(task, job, original)); } catch {}
+  }
+  function releaseClosedWorker(lock, trackLock) {
+    const at = iso(now());
+    lock.physicalCleanup.phase = "worker_exited";
+    lock.status = "released";
+    lock.releasedAt = lock.updatedAt = at;
+    lock.releaseReason = "wecom_worker_exited";
+    const { task, job } = execution(lock);
+    if (!terminal(task?.status) || !terminal(job?.status)) return null;
+    const original = state.deviceLocks.find(l => l.lockId === lock.physicalCleanup.originalLockId && l.status === "active");
+    if (!original) return null;
+    if (original.deviceId !== lock.deviceId || original.lockType !== task.type || original.taskId !== job.jobId
+      || original.ownerUserId !== job.userId) fail("original_lock_mismatch");
+    trackLock(original);
+    original.status = "released";
+    original.releasedAt = original.updatedAt = at;
+    original.releaseReason = lock.releaseReason;
+    return original;
+  }
+  function canRecoverExit(lock, agentId) {
+    const duty = lock.physicalCleanup;
+    if (!isWecomCleanupPending(lock) || committing.has(lock.deviceId) || duty?.binding?.agentId !== agentId || duty.recovery
+      || !deviceMatches(lock) || conflict(lock, null)
+      || (duty.verification && !terminal(verificationTask(lock)?.status))) return false;
+    const { task, job } = execution(lock);
+    return registeredWorker(lock, task, job) && terminal(task.status) && terminal(job.status);
+  }
+  function canReleaseUnstarted(lock, agentId) {
+    const duty = lock.physicalCleanup;
+    if (!isWecomCleanupPending(lock) || committing.has(lock.deviceId) || duty?.binding?.agentId !== agentId
+      || duty.releaseOnWorkerExit !== true || duty.phase !== "awaiting_host"
+      || duty.hosts || duty.causal?.bootstrap || !deviceMatches(lock)) return false;
+    const { task, job } = execution(lock);
+    return originalWorkerBinding(lock, task, job) && terminal(task.status) && terminal(job.status);
+  }
+  function exitCandidates(agentId) {
+    const eligible = state.deviceLocks.filter(l => !l.physicalCleanup?.hostClosedAt && canRecoverExit(l, agentId));
+    if (!eligible.length) {
+      exitCursors.delete(agentId);
+      return [];
+    }
+    const start = eligible.findIndex(l => l.lockId === exitCursors.get(agentId)) + 1;
+    const selected = eligible.slice(start, start + 2);
+    if (selected.length < 2) selected.push(...eligible.slice(0, Math.min(start, 2 - selected.length)));
+    exitCursors.set(agentId, selected.at(-1).lockId);
+    return selected.map(({ physicalCleanup: d }) => ({ binding: d.binding, hosts: d.hosts, bootstrap: d.causal.bootstrap }));
+  }
+  function registeredWorker(lock, task, job) {
+    const duty = lock.physicalCleanup;
+    return Boolean(duty.hosts?.length && duty.causal?.bootstrap && originalWorkerBinding(lock, task, job));
+  }
+  function originalWorkerBinding(lock, task, job) {
+    const duty = lock.physicalCleanup;
+    return Boolean(duty.causal?.protocol === WECOM_CAUSAL_PROTOCOL
+      && task?.type === "wecom_customer_preview" && job?.kind === task.type
+      && isDeepStrictEqual(task.payload?.physicalCleanup, duty.binding)
+      && task.payload?.automationJobId === job.jobId && job.windowsTaskId === task.taskId
+      && job.lockId === duty.originalLockId);
+  }
   function verificationTask(lock) {
     return state.windowsTasks.find(t => t.taskId === lock.physicalCleanup?.verification?.verificationTaskId);
   }
@@ -195,6 +268,25 @@ export function createWecomCleanupService({ state, persist, conflict = () => fal
     return serialize(lock.deviceId, async () => {
       assertCleanupBinding(lock, body?.binding, agentId);
       if (!deviceMatches(lock)) fail("binding_mismatch");
+      const recovering = action === "recover-exit";
+      if (recovering || (action === "host-closed" && lock.physicalCleanup.releaseOnWorkerExit === true)) {
+        const { task, job } = execution(lock);
+        if (!registeredWorker(lock, task, job)) fail("host_unconfirmed");
+        if (lock.status === "released" && lock.releaseReason === "wecom_worker_exited") {
+          recordWecomHostClosed(lock, body, now());
+          return { ok: true, reused: true };
+        }
+        if (!isWecomCleanupPending(lock)) fail("binding_mismatch");
+        if (recovering && !canRecoverExit(lock, agentId)) fail("host_unconfirmed");
+        const released = await transaction(lock, ({ trackLock }) => {
+          noteWecomTerminal(lock, task, job, now());
+          recordWecomHostClosed(lock, body, now());
+          return releaseClosedWorker(lock, trackLock);
+        });
+        if (released) onBusinessRelease(released);
+        retireClosedWorker(task, lock);
+        return { ok: true };
+      }
       if (action === "proof" && lock.status === "released") {
         if (!isDeepStrictEqual(body, lock.physicalCleanup.proof)) fail("proof_invalid");
         return { ok: true, verified: true, reused: true };
@@ -267,8 +359,23 @@ export function createWecomCleanupService({ state, persist, conflict = () => fal
   }
   // Recover one missed request after restart/outbox delay. Never loop failed
   // verification generations or replay the original business task.
-  async function reconcile(agentId) {
+  async function reconcile(agentId, { releaseOnWorkerExit = false } = {}) {
+    if (releaseOnWorkerExit) {
+      // An already registered, closed worker is sufficient for older tasks
+      // once their independent verifier has stopped. Leave its audit intact.
+      const canRelease = l => l.physicalCleanup?.hostClosedAt && canRecoverExit(l, agentId) || canReleaseUnstarted(l, agentId);
+      const completed = state.deviceLocks.find(canRelease);
+      if (completed) return serialize(completed.deviceId, async () => {
+        if (!canRelease(completed)) return null;
+        const released = await transaction(completed, ({ trackLock }) => releaseClosedWorker(completed, trackLock));
+        if (released) onBusinessRelease(released);
+        retireClosedWorker(execution(completed).task, completed);
+        return { ok: true, released: true };
+      });
+      return null;
+    }
     const lock = state.deviceLocks.find(l => isWecomCleanupPending(l)
+      && l.physicalCleanup?.releaseOnWorkerExit !== true
       && l.physicalCleanup?.causal?.serverEpoch===clock.epoch && l.physicalCleanup?.binding?.agentId === agentId && l.physicalCleanup.hostClosedAt
       && !l.physicalCleanup.verification && deviceMatches(l) && !conflict(l, null)
       && (l.physicalCleanup.originalTerminalAt || terminal(execution(l).task?.status) || terminal(execution(l).job?.status)));
@@ -314,6 +421,7 @@ export function createWecomCleanupService({ state, persist, conflict = () => fal
     if(task.type==="wecom_customer_preview"){
       const {job}=contextFor(task);if(job&&!terminal(job.status)){job.status=task.status;job.updatedAt=task.updatedAt;job.result={...job.result,errorCode:code};if(budget.known)job.completedAt=task.updatedAt;}
       const hold=pending(task.deviceId);if(hold)noteWecomTerminal(hold,task,job,now());
+      if (budget.known) retireClosedWorker(task);
     }
     return true;
   }
@@ -431,6 +539,6 @@ export function createWecomCleanupService({ state, persist, conflict = () => fal
     });
   }
   return { pending, canPick, picked, noteTerminal, ensureLegacy, handle, lease, leaseProof,reconcile, status, originalReady, checkpoint, checkpointWriting,
-    recoveryGet,recoveryStart,recoveryLease,recoveryHandle,
+    recoveryGet,recoveryStart,recoveryLease,recoveryHandle,retireClosedWorker,exitCandidates,
     beginBusinessLease:()=>clock.mark(),finishBusinessCreation:stamp=>clock.releaseMark(stamp),bindBusinessLease,businessRemaining,businessLeaseState,businessLockState,createObligation,causalTask,expireTask };
 }

@@ -43,7 +43,7 @@ export function physicalHosts(value){
 }
 
 export function cleanupRoute(binding,action){
-  if(!['host','host-closed','verify','lease','challenge','proof','recovery-lease','recovery-challenge','recovery-proof'].includes(action))fail('wecom_cleanup_route_invalid');
+  if(!['host','host-closed','verify','lease','challenge','proof','recover-exit','recovery-lease','recovery-challenge','recovery-proof'].includes(action))fail('wecom_cleanup_route_invalid');
   return `/api/v1/windows-agents/${encodeURIComponent(binding.agentId)}/wecom-cleanup/${encodeURIComponent(binding.obligationId)}/${action}`;
 }
 
@@ -51,7 +51,7 @@ export function createCleanupRequest(config){
   const base=new URL(config.serverBaseUrl);
   if(!['http:','https:'].includes(base.protocol)||base.username||base.password)fail('wecom_cleanup_origin_invalid');
   return async(route,{method='POST',body,timeoutMs=5000}={})=>{
-    if(!/^\/api\/v1\/windows-agents\/[^/]+\/wecom-cleanup\/[^/]+\/(host|host-closed|verify|lease|challenge|proof|recovery-lease|recovery-challenge|recovery-proof)(?:\?.*)?$/.test(route))fail('wecom_cleanup_route_invalid');
+    if(!/^\/api\/v1\/windows-agents\/[^/]+\/wecom-cleanup\/[^/]+\/(host|host-closed|verify|lease|challenge|proof|recover-exit|recovery-lease|recovery-challenge|recovery-proof)(?:\?.*)?$/.test(route))fail('wecom_cleanup_route_invalid');
     let response,value;
     try{
       if(!Number.isFinite(timeoutMs)||timeoutMs<=0)throw Error('expired');

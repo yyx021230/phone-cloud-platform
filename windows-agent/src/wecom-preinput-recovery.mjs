@@ -40,13 +40,17 @@ export async function runWecomPreinputRecovery(task,{config,agentDir,signal,spaw
   const fields=Object.fromEntries(['verificationId','verificationNonce','verificationTaskId'].map(k=>[k,input[k]]));
   const began=performance.now(),lease=await cleanupRequest(cleanupRoute(binding,'recovery-lease')+'?'+new URLSearchParams(fields),{method:'GET'});
   if(lease?.valid!==true||!equal(lease.causalLease,input.causalLease)||!Number.isSafeInteger(lease.remainingMs)||lease.remainingMs>120000||lease.remainingMs-(performance.now()-began)<=3000)fail();
-  const challenged=performance.now(),response=await cleanupRequest(cleanupRoute(binding,'recovery-challenge'),{body:{binding,...fields},timeoutMs:3000}),c=response?.challenge;
-  if(response?.ok!==true||!exact(c,['protocol','epoch','verificationLeaseId','challengeId'])||c.protocol!==WECOM_CAUSAL_PROTOCOL
-    ||c.epoch!==input.causalLease.epoch||c.verificationLeaseId!==input.causalLease.leaseId||!identifier(c.challengeId)||performance.now()-challenged>=3000)fail();
-  input.challenge={...c};
-  const proof=await prove(input,{config,agentDir,signal,spawnChild,script:'wecom_preinput_recovery.py',validate:recoveryProof});
+  let challenged;
+  const prepareInput=async()=>{
+    challenged=performance.now();
+    const response=await cleanupRequest(cleanupRoute(binding,'recovery-challenge'),{body:{binding,...fields},timeoutMs:3000}),c=response?.challenge;
+    if(response?.ok!==true||!exact(c,['protocol','epoch','verificationLeaseId','challengeId'])||c.protocol!==WECOM_CAUSAL_PROTOCOL
+      ||c.epoch!==input.causalLease.epoch||c.verificationLeaseId!==input.causalLease.leaseId||!identifier(c.challengeId)||performance.now()-challenged>=3000)fail();
+    input.challenge={...c};
+  };
+  const proof=await prove(input,{config,agentDir,signal,spawnChild,script:'wecom_preinput_recovery.py',validate:recoveryProof,prepareInput});
   recoveryProof(proof,input);
-  if(signal?.aborted||performance.now()-challenged>3000)fail();
+  if(signal?.aborted||!Number.isFinite(challenged)||performance.now()-challenged>3000)fail();
   await submitSamePhysicalProof(binding,proof,{request:cleanupRequest,action:'recovery-proof'});
   return {verified:true,code:'wecom_cleanup_recovery_verified'};
 }

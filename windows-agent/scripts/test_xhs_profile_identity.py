@@ -18,12 +18,13 @@ def login_tree():
 def milestone():return ET.parse(S/'fixtures/xhs/profile-milestone-500-likes-86.xml').getroot()
 def notification():return ET.parse(S/'fixtures/xhs/profile-index-notification-71.xml').getroot()
 class ProfileIdentityTests(unittest.TestCase):
- def test_unactivated_oppo_prompt_stops_without_back_or_native_read(self):
+ def test_unproven_oppo_window_stops_after_read_only_ownership_check(self):
   ota='mCurrentFocus=Window{x u0 com.oplus.ota}'
-  with patch.object(sync,'focus',return_value=ota),patch.object(sync,'navigation_capture') as capture,patch.object(sync,'native_window_capture') as native,patch.object(sync,'adb') as adb:
+  with patch.object(sync,'focus',return_value=ota),patch.object(sync,'navigation_capture') as capture,patch.object(sync,'native_window_capture') as native,patch.object(sync,'adb',return_value=ota) as adb:
    with self.assertRaisesRegex(sync.ElementListReadError,'unsupported foreground'):
     sync.prove_profile_identity(args(),tree(),Mock(),events(),'SYNTH_123')
-   capture.assert_not_called();native.assert_not_called();adb.assert_not_called()
+   capture.assert_not_called();native.assert_not_called()
+   adb.assert_called_once_with('adb','serial','shell','dumpsys','window',timeout=8)
 
  def test_unactivated_clone_notification_is_not_a_location_permission(self):
   a=args();a.app_slot='app2'

@@ -127,3 +127,29 @@ test('failed persistence restores session, pending task and jobs without exposin
  await assert.rejects(f.adapter.stop(f.c,x),/managed_lookup_persistence_failed/);x.rollback();
  assert.deepEqual(f.state,before);assert.equal(f.released.length,0);
 });
+
+test('acknowledged cleanup interrupted by a short Agent outage becomes retryable on reconnect',async()=>{
+ const f=fixture(),t=tx();await f.adapter.stop(f.c,t);t.commit();
+ const job=f.state.automationJobs.find(j=>j.jobId===f.session.pendingJobId),task=f.state.windowsTasks.find(t=>t.taskId===job.windowsTaskId);
+ job.status='stalled';task.status='stalled';task.delivery={ackedAt:new Date().toISOString(),lookupRuntimeId:runtime};
+ const observation=f.adapter.observe(f.c);
+ assert.equal(observation.stopUnconfirmed,true,'stalled cleanup must not stay unknown forever');assert.equal(observation.stopJobId,job.jobId);assert.notEqual(observation.stopped,true);
+ const bad=structuredClone(task);task.payload.managedLookup.generation='other';assert.notEqual(f.adapter.observe(f.c).stopUnconfirmed,true);Object.assign(task,bad);
+ const fence=tx();await f.adapter.fenceCleanupWait(f.c,fence,'lookup_round_stopped');fence.commit();assert.equal(task.status,'cancelled');assert.equal(f.released.length,0);
+});
+
+test('interrupted cleanup classification rejects foreign scope and unacknowledged or incomplete stops',async()=>{
+ const changes=[
+  f=>f.task.payload.automationJobId='other',f=>f.task.payload.automationSessionId='other',
+  f=>f.task.payload.managedLookup.generation='other',f=>f.task.agentId='other',f=>f.task.deviceId='other',
+  f=>delete f.task.delivery.ackedAt,f=>f.task.delivery.ackedAt='invalid',f=>delete f.task.delivery.lookupRuntimeId,
+  f=>f.job.clientId='other',f=>f.job.source='open-api',f=>f.job.sessionId='other',f=>f.job.kind='alipay_name_query',
+  f=>f.job.status='running',f=>f.task.status='running',f=>f.session.managedLookupGeneration='other'
+ ];
+ for(const change of changes){
+  const f=fixture(),t=tx();await f.adapter.stop(f.c,t);t.commit();
+  f.job=f.state.automationJobs.find(j=>j.jobId===f.session.pendingJobId);f.task=f.state.windowsTasks.find(t=>t.taskId===f.job.windowsTaskId);
+  f.job.status='stalled';f.task.status='stalled';f.task.delivery={ackedAt:new Date().toISOString(),lookupRuntimeId:runtime};change(f);
+  const before=structuredClone(f.state);assert.equal(f.adapter.interruptedCleanup(f.c),null);assert.deepEqual(f.state,before);assert.equal(f.released.length,0);
+ }
+});

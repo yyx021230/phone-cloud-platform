@@ -7,6 +7,8 @@ const lookupReaderStopBarriers = new Map();
 import { runWecomPreviewTask } from "./wecom-preview-task.mjs";
 import { physicalBinding } from "./wecom-cleanup-protocol.mjs";
 import { handleWecomCleanupVerification } from "./wecom-cleanup-verify.mjs";
+import { createWecomExitReconciler } from "./wecom-worker-exits.mjs";
+import { observeWecomReader } from "./wecom-reader-readiness.mjs";
 import {runWecomPreinputRecovery} from './wecom-preinput-recovery.mjs';
 import {collectLookupTrace, isAutomaticLookupResume} from "./lookup-recovery-trace.mjs";
 import { createRecoveryIsolation } from './recovery-isolation.mjs';
@@ -392,6 +394,14 @@ const lookupHumanObserverTimer = setInterval(
 
 setInterval(() => runGuardedInterval("heartbeat", () => heartbeat()), config.heartbeatIntervalSeconds * 1000);
 setInterval(() => scanAndSync(), config.scanIntervalSeconds * 1000);
+const reconcileWecomExits = createWecomExitReconciler({ config, agentDir, api });
+setInterval(() => { void reconcileWecomExits().catch(() => {}); }, 30_000).unref();
+setInterval(() => {
+  void runGuardedInterval("wecom reader readiness", () => observeWecomReader({ config, agentDir, api,
+    canObserve: serial => !pnpScreenCoordinator.active && !isDeviceSerialReserved(serial)
+      && lastDevices.some(device => device.adbSerial === serial && device.state === "device")
+  })).catch(() => {});
+}, 30_000).unref();
 setInterval(() => runGuardedInterval("task poll", () => pollTask()), config.taskPollIntervalSeconds * 1000);
 airtestWorkerCleanupTimer = setInterval(
   () => runGuardedInterval("airtest worker cleanup", () => cleanupIdleAirtestWorkers()),
@@ -1166,6 +1176,7 @@ async function pollTask() {
     params.set("wecomRemarkPhone", "verified-v1");
     params.set("wecomCleanupProtocol", "1");
     params.set("wecomCausalProtocol", "wecom-causal-v1");
+    params.set("wecomWorkerExitProtocol", "1");
     params.set('wecomPreinputRecovery','wecom-preinput-recovery-v1');
     const suffix = params.size ? `?${params.toString()}` : "";
     const payload = await api(`/api/v1/windows-agents/${encodeURIComponent(config.agentId)}/tasks/next${suffix}`);
@@ -1274,8 +1285,16 @@ async function runTask(task, options = {}) {
       ? "企微单次邀请流程结束，请核对发送状态"
       : previewBlocked ? "企微预览已保护性停止，未发送邀请"
       : collectionIncomplete ? (result.collection ? "已保存部分采集结果" : result.message) : "执行成功";
-    await taskEvent(task, "finish", collectionIncomplete || previewBlocked ? "warn" : "info", finishMessage, compactTaskResultForEvent(result))
-      .catch((error) => log("task finish event failed", { taskId: task.taskId, error: error.message }));
+    const finishLevel = collectionIncomplete || previewBlocked || result.diagnostic?.wecomFailureCapture ? "warn" : "info";
+    await taskEvent(task, "finish", finishLevel, finishMessage, compactTaskResultForEvent(result))
+      .catch((error) => {
+        if (task.type === "wecom_customer_preview" && result.screenshot) {
+          result.diagnostic.wecomFailureCapture = { ...result.diagnostic.wecomFailureCapture, state: "unavailable", reason: "upload_unconfirmed" };
+          result.uiSnapshot = result.uiSnapshot.replace("失败截图已脱敏", "失败截图上传未确认");
+        }
+        log("task finish event failed", { taskId: task.taskId, error: error.message });
+      });
+    if (task.type === "wecom_customer_preview") delete result.screenshot;
     if (isLookup) lookupTerminal = { status: "succeeded", result };
     else await taskStatus(task, collectionIncomplete || previewBlocked ? "failed" : "succeeded", result);
   } catch (error) {
@@ -3977,8 +3996,9 @@ function compactTaskResultForEvent(result = {}) {
     runnerEventCount: runnerLog.length,
     lastRunnerStep,
     message: result.message || "",
-    errorCode: result.errorCode || result.code || "",
+    errorCode: result.errorCode || result.code || result.previewCode || "",
     diagnostic: result.diagnostic || null,
+    ...(result.diagnostic?.wecomFailureCapture ? { uiSnapshot: result.uiSnapshot || "" } : {}),
     evidence: result.evidence || null,
     screenshot: compactScreenshotForTransport(result.screenshot || null, { includeDataUrl: true, maxDataUrlBytes: 8_000_000 }),
     xmlPath: result.xmlPath || ""
@@ -4020,6 +4040,8 @@ async function taskEvent(task, phase, level, message, detail = {}) {
   if (!safeDetail.uiHierarchy && normalizedDetail?.uiHierarchy) safeDetail.uiHierarchy = String(normalizedDetail.uiHierarchy || "").slice(0, 300_000);
   return await api(`/api/v1/windows-agent-tasks/${encodeURIComponent(task.taskId)}/events`, {
     method: "POST",
+    ...(task.type === "wecom_customer_preview" && safeDetail.diagnostic?.wecomFailureCapture
+      ? { timeoutMs: 4_000 } : {}),
     body: {
       adbSerial: task.adbSerial,
       phase,
@@ -4033,7 +4055,8 @@ async function taskEvent(task, phase, level, message, detail = {}) {
       uiSnapshot: safeDetail.uiSnapshot || "",
       uiHierarchy: safeDetail.uiHierarchy || "",
       screenshot: safeDetail.screenshot || null,
-      detail: safeDetail
+      detail: task.type === "wecom_customer_preview" && safeDetail.screenshot
+        ? { ...safeDetail, screenshot: undefined } : safeDetail
     }
   });
 }
@@ -4118,6 +4141,40 @@ function compactTaskResultForStatus(result = {}) {
     if (result.invitationRequestConfirmed === true && result.invitationRequestProof === "wecom_system_dialog_v1") {
       compact.invitationRequestConfirmed = true;
       compact.invitationRequestProof = "wecom_system_dialog_v1";
+    }
+    function prearmedAckEvidence(value, expected = {}) {
+      const keys = ['version','taskId','androidUser','operationFingerprint','source','noticeSha256','observedAfterClickMs','prearmed','samples'];
+      if (!value || typeof value !== 'object' || Array.isArray(value)
+          || Object.keys(value).length !== keys.length || keys.some(k => !Object.hasOwn(value,k))
+          || value.version !== 1 || !/^[A-Za-z0-9_-]{1,100}$/.test(value.taskId || '')
+          || typeof value.taskId !== 'string' || !Number.isSafeInteger(value.androidUser) || value.androidUser < 0 || value.androidUser > 99999
+          || ['operationFingerprint','noticeSha256'].some(k => typeof value[k] !== 'string' || !/^[a-f0-9]{64}$/.test(value[k]))
+          || !['android_toast_queue','native_toast','native_dialog'].includes(value.source)
+          || !Number.isSafeInteger(value.observedAfterClickMs) || value.observedAfterClickMs < 0 || value.observedAfterClickMs > 12000
+          || value.prearmed !== true || value.samples !== (value.source === 'native_dialog' ? 2 : 1)
+          || Object.entries(expected).some(([k,v]) => v !== undefined && value[k] !== v)) return null;
+      return Object.fromEntries(keys.map(k => [k,value[k]]));
+    }
+    const ack = prearmedAckEvidence(result.invitationRequestEvidence);
+    if (result.invitationRequestConfirmed === true && result.invitationRequestProof === 'wecom_prearmed_ack_v1'
+        && result.remarkPhoneSet === true && ack) {
+      compact.invitationRequestConfirmed = true;
+      compact.invitationRequestProof = 'wecom_prearmed_ack_v1';
+      compact.invitationRequestEvidence = ack;
+    }
+    function sendReturnEvidence(value, expected = {}) {
+      const keys=['version','taskId','androidUser','operationFingerprint','source','profileSha256','clickIssued','samples'];
+      if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).length!==keys.length||keys.some(k=>!Object.hasOwn(value,k))
+          ||value.version!==1||typeof value.taskId!=='string'||!/^[A-Za-z0-9_-]{1,100}$/.test(value.taskId)
+          ||!Number.isSafeInteger(value.androidUser)||value.androidUser<0||value.androidUser>99999
+          ||['operationFingerprint','profileSha256'].some(k=>typeof value[k]!=='string'||!/^[a-f0-9]{64}$/.test(value[k]))
+          ||value.source!=='returned_recipient_profile'||value.clickIssued!==true||value.samples!==1
+          ||Object.entries(expected).some(([k,v])=>v!==undefined&&value[k]!==v))return null;
+      return Object.fromEntries(keys.map(k=>[k,value[k]]));
+    }
+    const returned=sendReturnEvidence(result.invitationRequestEvidence);
+    if(result.invitationRequestConfirmed===true&&result.invitationRequestProof==='wecom_send_return_v1'&&result.remarkPhoneSet===true&&returned){
+      compact.invitationRequestConfirmed=true;compact.invitationRequestProof='wecom_send_return_v1';compact.invitationRequestEvidence=returned;
     }
     if (result.previewCode === "wecom_add_friend_too_frequent" && result.addFriendLimitConfirmed === true
         && result.addFriendLimitProof === "wecom_system_dialog_v1") {

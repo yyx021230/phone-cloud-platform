@@ -8,6 +8,12 @@ import re
 from wecom_invite_preview import StopPreview
 
 
+class ElementTapNotAttempted(StopPreview):
+    """The adapter stopped before calling the tap transport."""
+
+    tap_not_attempted = True
+
+
 def tap_command(x, y, wm_size, poco_size):
     if (type(x) not in (int, float) or type(y) not in (int, float)
             or not math.isfinite(x) or not math.isfinite(y)
@@ -42,11 +48,16 @@ class ElementAdbInput:
         return getattr(self.original, name)
 
     def click(self, x, y):
-        if self.authorize() is not True:
-            raise StopPreview('device_lease_lost')
-        command = tap_command(x, y, self.shell('wm size'), self.screen_size())
-        if self.authorize() is not True:
-            raise StopPreview('device_lease_lost')
+        try:
+            if self.authorize() is not True:
+                raise StopPreview('device_lease_lost')
+            command = tap_command(x, y, self.shell('wm size'), self.screen_size())
+            if self.authorize() is not True:
+                raise StopPreview('device_lease_lost')
+        except StopPreview as error:
+            raise ElementTapNotAttempted(str(error)) from error
+        except Exception as error:
+            raise ElementTapNotAttempted('wecom_element_preflight_failed') from error
         # Unknown delivery is never repeated, including a rejected response.
         response = self.tap(command)
         if not isinstance(response, str) or response.strip():

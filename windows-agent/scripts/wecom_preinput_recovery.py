@@ -276,6 +276,8 @@ def execute(value,*,cancelled=lambda:False,clock=time.monotonic,wall=time.time,s
 def main():
     cancelled=threading.Event();started=time.perf_counter();task_id=None
     try:
+        if os.environ.get('PHONECLOUD_WECOM_PROOF_READY')=='1':
+            print('wecom-proof-ready-v1',flush=True)
         value=json.loads(read_line(sys.stdin,32768));task_id=value.get('taskId')if isinstance(value,dict)else None;start(sys.stdin,cancelled)
         result={'ok':True,'proof':execute(value,cancelled=cancelled.is_set)}
     except VerifyStop as error:

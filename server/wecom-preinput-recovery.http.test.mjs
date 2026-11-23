@@ -35,7 +35,7 @@ test('actual admin/Agent HTTP, rollout gate, empty proof denial, lost ACK and re
  await f.request('POST',f.prefix+'recovery-proof',f.other,{},401);await f.request('POST',f.prefix+'recovery-proof',f.agent,{},409);
  const {createCleanupRequest}=await import('../windows-agent/src/wecom-cleanup-protocol.mjs');const config={agentId:'fixture-agent',serverBaseUrl:f.base,agentToken:f.agent};
  f.drop();let calls=0;
- const result=await runWecomPreinputRecovery(task,{config,agentDir:'/synthetic',cleanupRequest:createCleanupRequest(config),prove:async input=>{calls++;return {binding:input.physicalCleanup,verificationId:input.verificationId,verificationNonce:input.verificationNonce,verificationTaskId:input.verificationTaskId,
+ const result=await runWecomPreinputRecovery(task,{config,agentDir:'/synthetic',cleanupRequest:createCleanupRequest(config),prove:async(input,{prepareInput})=>{calls++;await prepareInput();return {binding:input.physicalCleanup,verificationId:input.verificationId,verificationNonce:input.verificationNonce,verificationTaskId:input.verificationTaskId,
  challenge:input.challenge,retiredProducer:input.retiredProducer,observer:{...input.retiredProducer,pid:200},snapshots:[1,2].map(i=>({sequence:i,elapsedMs:i*100,observedAt:'2026-11-03T09:00:00.000Z',packagesAbsent:true,packageNames:['com.netease.open.pocoservice','com.netease.open.pocoservice.test'],serialForwardCount:0,producerRetired:true,wecomWorkersAbsent:true}))};}});
  assert.equal(result.verified,true);assert.equal(calls,1);
  const saved=await f.snapshot(),lock=saved.deviceLocks.find(l=>l.lockId==='obligation');assert.equal(lock.status,'released');assert.equal(lock.physicalCleanup.hosts,null);assert.equal(lock.physicalCleanup.hostClosedAt,'');

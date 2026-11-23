@@ -42,10 +42,13 @@ class BudgetTests(unittest.TestCase):
             def log_message(self,*args):pass
         server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);server.daemon_threads=True
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        # This is a loopback timeout fixture. Inheriting a workstation proxy
+        # can fail before our receiver ever accepts the intended request.
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         class Transport:
             def send(self,request,timeout=None):
                 req=urllib.request.Request('http://127.0.0.1:%d/'%server.server_port,data=b'{}')
-                with urllib.request.urlopen(req,timeout=timeout) as response:return response.read()
+                with opener.open(req,timeout=timeout) as response:return response.read()
         client=types.SimpleNamespace(transport=Transport());bound_rpc_transport(client,.15)
         class Driver:
             def snapshot(self):return HOME

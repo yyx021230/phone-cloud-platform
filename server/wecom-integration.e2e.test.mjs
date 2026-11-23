@@ -19,7 +19,7 @@ async function until(read, predicate, label, timeout = 10000) {
   while (Date.now() < deadline) { const value = await read(); if (predicate(value)) return value; await pause(20); }
   assert.fail('timed out: ' + label);
 }
-async function fixture(t) {
+async function fixture(t, { releaseOnWorkerExit = false } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wecom-external-e2e-'));
   const agentDir = path.join(dir, 'fake-agent'); await fs.mkdir(agentDir);
   const reservation = net.createServer().listen(0, '127.0.0.1'); await once(reservation, 'listening');
@@ -81,8 +81,12 @@ async function fixture(t) {
   await adminCall('PUT', '/api/v1/devices/adb%3ASIM-OFFLINE', admin, { deviceName: '68', listingStatus: 'listed' });
   await adminCall('POST', '/api/v1/windows-agents/simulated-agent/devices/sync', agentToken, { agent: { agentId: 'simulated-agent' }, devices: [...Object.values(pool).map(d => ({ adbSerial: d.serial, state: 'device', model: 'Synthetic' })), { adbSerial: 'SIM-NON-WECOM', state: 'device', model: 'Synthetic' }, { adbSerial: 'SIM-OFFLINE', state: 'offline', model: 'Synthetic' }] });
   const client = new WecomClient({ baseUrl, token: admin });
-  async function next() { return (await adminCall('GET', '/api/v1/windows-agents/simulated-agent/tasks/next?wecomPreview=wecom-invitation-v4&wecomCleanupProtocol=1&wecomCausalProtocol=wecom-causal-v1', agentToken)).task; }
-  cleanupFixture=createSimulatedWecomCleanup({request:adminCall,agentId:"simulated-agent",token:agentToken,nextRoute:"/api/v1/windows-agents/simulated-agent/tasks/next?wecomPreview=wecom-invitation-v4&wecomCleanupProtocol=1&wecomCausalProtocol=wecom-causal-v1",runtimeHostRegistration:true});
+  const nextRoute = '/api/v1/windows-agents/simulated-agent/tasks/next?wecomPreview=wecom-invitation-v4&wecomCleanupProtocol=1&wecomCausalProtocol=wecom-causal-v1';
+  async function next() {
+    const route = releaseOnWorkerExit ? nextRoute + '&wecomWorkerExitProtocol=1' : nextRoute;
+    return (await adminCall('GET', route, agentToken)).task;
+  }
+  if (!releaseOnWorkerExit) cleanupFixture = createSimulatedWecomCleanup({request:adminCall,agentId:"simulated-agent",token:agentToken,nextRoute,runtimeHostRegistration:true});
   function execute(task, { waitAtClaim = false, loseClaimReply = false } = {}) {
     const operation = (async () => {
       const result = await runWecomPreviewTask(task, {
@@ -93,7 +97,8 @@ async function fixture(t) {
           assert.ok(!JSON.stringify(args).includes(task.payload.phoneNumber), 'customer input must be stdin-only');
           const child = spawn(command, [path.join(root, 'verification/wecom-v1-causal-http-20261103/simulated_worker.py')], {
             ...options, cwd: root, env: { PATH: process.env.PATH, PYTHONPATH: path.join(root, 'windows-agent/scripts'),
-              PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1', WECOM_SIM_PHYSICAL_READY: '1', WECOM_SIM_PAUSE: String(waitAtClaim), WECOM_SIM_LOSE_CLAIM_REPLY: String(loseClaimReply) } });
+              no_proxy: '127.0.0.1,localhost', PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1',
+              WECOM_SIM_PHYSICAL_READY: '1', WECOM_SIM_PAUSE: String(waitAtClaim), WECOM_SIM_LOSE_CLAIM_REPLY: String(loseClaimReply) } });
           children.add(child); child.once('exit', () => children.delete(child)); return child;
         }
       });
@@ -109,6 +114,7 @@ async function fixture(t) {
   }
   async function release(task) { await fs.writeFile(path.join(agentDir, 'data/simulation', task.taskId + '.release'), 'release'); }
   return { dir, client, baseUrl, admin, agentToken, adminCall, next, execute, record, release, trace,
+    inventoryTotal: Object.keys(pool).length + 2,
     loseNextPostReply() { losePost = true; }, lostTaskId: () => lostTaskId, restart: async () => { await stop(); await start(); },
     async allRecords() { return Promise.all((await fs.readdir(path.join(agentDir, 'data/simulation'))).filter(f => f.endsWith('.json')).map(async f => JSON.parse(await fs.readFile(path.join(agentDir, 'data/simulation', f), 'utf8')))); } };
 }
@@ -118,9 +124,10 @@ const apiFailure = status => error => error instanceof WecomApiError && error.st
 
 test('external client: discover -> four-field submit -> actual synthetic remark/send -> result; dual slots, timeout and restart never replay', { timeout: 45000 }, async t => {
   const f = await fixture(t), c = f.client;
-  const inventory = await c.devices(); assert.equal(inventory.total, 12);
-  const online = await c.devices({ onlineOnly: true }); assert.equal(online.total, 11);
+  const inventory = await c.devices(); assert.equal(inventory.total, f.inventoryTotal);
+  const online = await c.devices({ onlineOnly: true }); assert.equal(online.total, f.inventoryTotal - 1);
   assert.equal(online.devices.find(d => d.deviceNumber === '67').available, false);
+  assert.deepEqual(online.devices.find(d => d.deviceNumber === '202').appSlots.map(s => s.appSlot), ['main']);
   const dual = online.devices.find(d => d.deviceNumber === '155');
   assert.equal(dual.available, true); assert.deepEqual(dual.appSlots.map(s => s.appSlot), ['main', 'clone']);
   await assert.rejects(c.submit({ ...input('155'), appSlot: undefined }), apiFailure(400));
@@ -176,6 +183,20 @@ test('external client: discover -> four-field submit -> actual synthetic remark/
     publicEndpointKinds:3, clientTimeoutMs:100,
     perTask:records.map(({deviceNumber,appSlot,androidUser,searchCalls,saveCalls,sendCalls,claimCalls,remarkVerified})=>({deviceNumber,appSlot,androidUser,searchCalls,saveCalls,sendCalls,claimCalls,remarkVerified}))
   }));
+});
+
+test('a negotiated worker close permits the next invitation without a cleanup task', { timeout: 30000 }, async t => {
+  const f = await fixture(t, { releaseOnWorkerExit: true });
+  for (const phone of ['13000009808', '13000009809']) {
+    const job = await f.client.submit(input('59', 'main', phone));
+    const task = await f.next();
+    assert.equal(task.payload.automationJobId, job.taskId);
+    const outcome = await f.execute(task);
+    assert.equal((await f.record(task)).sendCalls, 1, outcome.previewCode);
+    assert.equal((await f.client.devices()).devices.find(d => d.deviceNumber === '59').available, true);
+    assert.equal(await f.next(), null);
+    assert.equal((await f.client.submit(input('59', 'main', phone))).taskId, job.taskId);
+  }
 });
 
 test('external client: mapping, ownership, malformed fields and authentication fail before any worker', { timeout: 30000 }, async t => {

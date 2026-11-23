@@ -268,3 +268,24 @@ test("new and ordinary locks persist with task in one transaction and rollback o
   assert.equal(db.calls.at(-1).sql, "rollback");
   assert.ok(!db.calls.some(c => c.sql === "commit"));
 });
+
+test("SMS restart respects completion in either durable representation beyond the recent task window", async () => {
+  const task = (taskId, status, second) => ({
+    taskId, type: "sms_sync_now", status, updatedAt: new Date(second * 1000).toISOString()
+  });
+  const oldDatabase = task("finished-in-checkpoint", "queued", 1);
+  const newCheckpoint = task(oldDatabase.taskId, "failed", 3);
+  const oldCheckpoint = task("finished-in-database", "queued", 1);
+  const newDatabase = task(oldCheckpoint.taskId, "success", 2);
+  const repo = createPostgresRepositories({getPool: async () => ({query: async query => {
+    if (typeof query === "string" && query.includes("data->>'type' = 'sms_sync_now'")) return {rows: [{data: oldDatabase}]};
+    if (typeof query === "object" && query.text.includes("from phone_cloud_windows_tasks")) {
+      assert.deepEqual(query.values, [[oldCheckpoint.taskId]]);
+      return {rows: [{data: newDatabase}]};
+    }
+    return {rows: []};
+  }})});
+  const checkpoint = {windowsTasks: [newCheckpoint, oldCheckpoint]};
+  applyStructuredOverlay(checkpoint, await repo.loadOverlay(checkpoint.windowsTasks));
+  assert.deepEqual(checkpoint.windowsTasks, [newCheckpoint, newDatabase]);
+});

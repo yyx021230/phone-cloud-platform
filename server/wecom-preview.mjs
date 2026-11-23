@@ -1,3 +1,4 @@
+import {confirmedWecomAck} from './wecom-ack-proof.mjs';
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { wecomExecution } from "./wecom-diagnostics.mjs";
@@ -76,8 +77,9 @@ export function publicPreview(job) {
     result: { status: job.result?.previewStatus || "", code: job.result?.previewCode || "",
       invitationSent: previewSendState(job) === "unknown" ? null : false, sendStatus: previewSendState(job), sendClaimed: Boolean(job.wecomSendClaimAt), remarkSaveStatus: job.result?.remarkSaveStatus || "not_attempted",
       ...(job.wecomRequireRemarkPhone === true ? {remarkPhoneSet:job.result?.remarkPhoneSet === true} : {}),
-      ...(job.wecomRequireRemarkPhone === true && job.wecomSendClaimAt && job.result?.invitationRequestConfirmed === true && job.result?.invitationRequestProof === 'wecom_system_dialog_v1'
-        ? {invitationRequestConfirmed:true,invitationRequestProof:'wecom_system_dialog_v1'} : {}),
+      ...(job.wecomRequireRemarkPhone === true && job.wecomSendClaimAt
+        ? confirmedWecomAck(job.result, {taskId:job.windowsTaskId,androidUser:job.wecomAndroidUser,
+            operationFingerprint:previewOperationFingerprint(job)}) : {}),
       ...(job.result?.previewCode === 'wecom_add_friend_too_frequent' && job.result?.addFriendLimitConfirmed === true && job.result?.addFriendLimitProof === 'wecom_system_dialog_v1'
         ? {addFriendLimitConfirmed:true,addFriendLimitProof:'wecom_system_dialog_v1'} : {}),
       ...(execution ? { execution } : {}), ...(errorInfo ? { errorInfo } : {}) } };
@@ -161,16 +163,18 @@ export function publicInvitation(task) {
 // A small inventory view for integration clients. No SIM/customer/ADB identity
 // or task owner data is carried into this projection.
 export function publicWecomDevice(device, { online = false, adbOnline = false, agentOnline = false,
-  listed = false, occupancy = null, mappingCount = 1 } = {}) {
+  listed = false, occupancy = null, mappingCount = 1, readerReason = "" } = {}) {
   const name = String(device.deviceName || "");
   const deviceNumber = /^[1-9]\d{0,2}$/.test(name) ? name : null;
   let slots = [], allowed = false;
   try { slots = previewSlots(device); allowed = mappingCount === 1; } catch { /* Not a configured WeCom phone. */ }
   if (!allowed) slots = [];
-  const busy = Boolean(occupancy);
+  const workerFault = occupancy?.kind === "wecom_physical_cleanup" && occupancy.deviceFault === true;
+  const busy = Boolean(occupancy) && !workerFault;
   const reason = !allowed ? (mappingCount > 1 && Object.hasOwn(WECOM_PREVIEW_DEVICES, name) ? "device_number_conflict" : "wecom_not_configured")
-    : !listed ? "device_not_listed" : !adbOnline ? "adb_offline" : !agentOnline ? "agent_offline" : busy ? "device_busy" : "";
-  const occupation = occupancy ? { type: occupancy.kind || "device_task",
+    : !listed ? "device_not_listed" : !adbOnline ? "adb_offline" : !agentOnline ? "agent_offline"
+      : workerFault ? "wecom_worker_exit_unconfirmed" : busy ? "device_busy" : readerReason;
+  const occupation = busy ? { type: occupancy.kind || "device_task",
     label: occupancy.kind === WECOM_PREVIEW_KIND ? "企微加客户" : occupancy.label || "设备任务" } : null;
   return { deviceNumber, deviceName: name, online, adbOnline, agentOnline, listed,
     busy, busyReason: occupation?.label || "", occupancy: occupation,

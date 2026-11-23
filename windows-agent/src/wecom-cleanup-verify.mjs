@@ -30,11 +30,11 @@ function validateProof(proof,input){
   return proof;
 }
 
-export async function nativeProof(input,{config,agentDir,signal,spawnChild=spawn,script='wecom_cleanup_verify.py',validate=validateProof}={}){
+export async function nativeProof(input,{config,agentDir,signal,spawnChild=spawn,script='wecom_cleanup_verify.py',validate=validateProof,prepareInput}={}){
   if(signal?.aborted)throw problem('wecom_cleanup_cancelled');
   return new Promise((resolve,reject)=>{
-    let child,output='',settled=false,reason=null,killTimer=null,started=false;
-    try{child=spawnChild(config.pythonCommand,[path.join(agentDir,'scripts',script)],{cwd:agentDir,windowsHide:true,stdio:['pipe','pipe','ignore'],env:{...process.env,PYTHONIOENCODING:'utf-8'}});}
+    let child,output='',bootOutput='',ready=!prepareInput,inputSent=false,settled=false,reason=null,killTimer=null,started=false;
+    try{child=spawnChild(config.pythonCommand,[path.join(agentDir,'scripts',script)],{cwd:agentDir,windowsHide:true,stdio:['pipe','pipe','ignore'],env:{...process.env,PYTHONIOENCODING:'utf-8',PHONECLOUD_WECOM_PROOF_READY:prepareInput?'1':'0'}});}
     catch{reject(problem('wecom_cleanup_worker_start_failed'));return;}
     started=Number.isInteger(child.pid)&&child.pid>0;child.once('spawn',()=>started=true);
     const finish=(error,result)=>{
@@ -49,21 +49,39 @@ export async function nativeProof(input,{config,agentDir,signal,spawnChild=spawn
     const abort=()=>stop(problem('wecom_cleanup_cancelled'));
     const timer=setTimeout(()=>stop(problem('wecom_cleanup_worker_timeout')),20000);
     signal?.addEventListener('abort',abort,{once:true});
-    child.stdout.on('data',b=>{if(output.length<=16384)output+=b.toString('utf8').slice(0,16385-output.length);if(output.length>16384)stop(problem('wecom_cleanup_worker_output_invalid'));});
+    const sendInput=()=>{
+      if(settled||reason||signal?.aborted)return;
+      try{inputSent=true;child.stdin.write(JSON.stringify(input)+'\n');}catch{stop(problem('wecom_cleanup_input_unknown'));}
+    };
+    child.stdout.on('data',b=>{
+      let part=b.toString('utf8');
+      if(!ready){
+        bootOutput+=part;const end=bootOutput.indexOf('\n');
+        if(end<0){if(bootOutput.length>100)stop(problem('wecom_cleanup_worker_output_invalid'));return;}
+        if(!/^wecom-proof-ready-v1\r?$/.test(bootOutput.slice(0,end))||bootOutput.slice(end+1).trim()){
+          stop(problem('wecom_cleanup_worker_output_invalid'));return;
+        }
+        ready=true;bootOutput='';
+        Promise.resolve().then(()=>{if(settled||reason||signal?.aborted)throw problem('wecom_cleanup_cancelled');return prepareInput(input);}).then(sendInput,error=>stop(problem(code(error))));return;
+      }
+      if(!inputSent){stop(problem('wecom_cleanup_worker_output_invalid'));return;}
+      if(output.length<=16384)output+=part.slice(0,16385-output.length);
+      if(output.length>16384)stop(problem('wecom_cleanup_worker_output_invalid'));
+    });
     child.stdin.on('error',()=>stop(problem('wecom_cleanup_input_unknown')));
     child.on('error',()=>started?stop(problem('wecom_cleanup_worker_unknown')):finish(problem('wecom_cleanup_worker_start_failed')));
     child.on('close',exit=>{
       if(settled)return;
       if(reason){finish(reason);return;}
       try{
-        if(exit!==0)throw problem('wecom_cleanup_worker_unknown');
+        if(exit!==0||!ready||!inputSent)throw problem('wecom_cleanup_worker_unknown');
         const value=JSON.parse(output.trim());
         if(value.ok===false&&exact(value,['ok','code']))throw problem(code({message:value.code}));
         if(!exact(value,['ok','proof'])||value.ok!==true)throw problem('wecom_cleanup_worker_output_invalid');
         finish(null,validate(value.proof,input));
       }catch(error){finish(problem(code(error)));}
     });
-    try{child.stdin.write(JSON.stringify(input)+'\n');}catch{stop(problem('wecom_cleanup_input_unknown'));}
+    if(!prepareInput)sendInput();
     if(signal?.aborted)abort();
   });
 }
@@ -75,14 +93,17 @@ export async function runWecomCleanupVerifyTask(task,{config,agentDir,signal,spa
   const leaseStarted=performance.now();
   const before=await cleanupRequest(cleanupRoute(input.physicalCleanup,'lease')+'?'+q,{method:'GET'});
   if(before?.valid!==true||!isDeepStrictEqual(before.causalLease,input.causalLease)||!Number.isSafeInteger(before.remainingMs)||before.remainingMs>120000||before.remainingMs-(performance.now()-leaseStarted)<=3000)throw problem('wecom_cleanup_lease_lost');
-  const challengeStarted=performance.now();
-  const response=await cleanupRequest(cleanupRoute(input.physicalCleanup,'challenge'),{body:{binding:input.physicalCleanup,...Object.fromEntries(['verificationId','verificationNonce','verificationTaskId'].map(k=>[k,input[k]]))},timeoutMs:3000});
-  const c=response?.challenge;
-  if(response?.ok!==true||!exact(c,['protocol','epoch','verificationLeaseId','challengeId'])||c.protocol!==WECOM_CAUSAL_PROTOCOL||c.epoch!==input.causalLease.epoch||c.verificationLeaseId!==input.causalLease.leaseId||typeof c.challengeId!=='string'||!/^[A-Za-z0-9_-]{1,160}$/.test(c.challengeId)||performance.now()-challengeStarted>=3000)throw problem('wecom_cleanup_proof_invalid');
-  input.challenge={...c};
-  const proof=await nativeProof(input,{config,agentDir,signal,spawnChild});
+  let challengeStarted;
+  const prepareInput=async()=>{
+    challengeStarted=performance.now();
+    const response=await cleanupRequest(cleanupRoute(input.physicalCleanup,'challenge'),{body:{binding:input.physicalCleanup,...Object.fromEntries(['verificationId','verificationNonce','verificationTaskId'].map(k=>[k,input[k]]))},timeoutMs:3000});
+    const c=response?.challenge;
+    if(response?.ok!==true||!exact(c,['protocol','epoch','verificationLeaseId','challengeId'])||c.protocol!==WECOM_CAUSAL_PROTOCOL||c.epoch!==input.causalLease.epoch||c.verificationLeaseId!==input.causalLease.leaseId||typeof c.challengeId!=='string'||!/^[A-Za-z0-9_-]{1,160}$/.test(c.challengeId)||performance.now()-challengeStarted>=3000)throw problem('wecom_cleanup_proof_invalid');
+    input.challenge={...c};
+  };
+  const proof=await nativeProof(input,{config,agentDir,signal,spawnChild,prepareInput});
   // nativeProof resolves only after the owned child actually closes.
-  if(performance.now()-challengeStarted>3000)throw problem('wecom_cleanup_proof_invalid');
+  if(!Number.isFinite(challengeStarted)||performance.now()-challengeStarted>3000)throw problem('wecom_cleanup_proof_invalid');
   if(signal?.aborted)throw problem('wecom_cleanup_cancelled');
   // The exact first-fact timestamps survive stdout, OS close and a lost ACK.
   // No normal taskStatus(succeeded): this endpoint atomically commits success.

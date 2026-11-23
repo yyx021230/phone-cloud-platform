@@ -4,7 +4,7 @@ import json
 import unittest
 import wecom_invite_preview as w
 import wecom_remark_preview as r
-from test_wecom_invite_preview import PHONE, OTHER, PATH, PROFILE, PREVIEW, Poco, frame, text
+from test_wecom_invite_preview import HOME, PHONE, OTHER, PATH, PROFILE, PREVIEW, Poco, frame, text
 
 
 def remark(name='', description='添加更多备注信息'):
@@ -52,6 +52,43 @@ def run(driver,**kwargs):
 
 
 class RemarkFlowTests(unittest.TestCase):
+    def test_v2156a_layout_matches_phone_and_closes_using_observed_button(self):
+        mapping = {r.NAME_ID: w.PACKAGE + ':id/d6g', r.DESCRIPTION_ID: w.PACKAGE + ':id/d51',
+                   r.BACK_ID: w.PACKAGE + ':id/o6d', w.PACKAGE + ':id/d_f': w.PACKAGE + ':id/dfc'}
+        device = Driver('已有备注')
+        device.pages = [replace(page, nodes=tuple(replace(node, name=mapping.get(node.name, node.name))
+                        for node in page.nodes)) for page in device.pages]
+        out = run(device, require_remark_phone=True)
+        self.assertTrue(out['readyToSend'])
+        self.assertTrue(out['remarkPhoneSet'])
+        self.assertEqual(device.calls, device.expected_actions)
+        self.assertEqual(device.calls.count('save_remark'), 1)
+        page = device.pages[6]
+        self.assertFalse(r.remark_phone_matches(page, OTHER))
+        mixed = replace(page, nodes=tuple(replace(node, name=r.DESCRIPTION_ID)
+                        if node.name == mapping[r.DESCRIPTION_ID] else node for node in page.nodes))
+        self.assertFalse(r.remark_phone_matches(mixed, PHONE))
+        scrolled = replace(page, nodes=tuple(node for node in page.nodes if node.text != '备注名'))
+        self.assertTrue(r.remark_phone_matches(scrolled, PHONE))
+        self.assertFalse(r.remark_phone_matches(scrolled, OTHER))
+        unproven = replace(scrolled, nodes=tuple(replace(node, name='foreign_company')
+                           if node.name == r.V2156A_COMPANY_ID else node for node in scrolled.nodes))
+        self.assertFalse(r.remark_phone_matches(unproven, PHONE))
+
+    def test_remarks_interrupted_by_real_home_do_not_replay(self):
+        class RemarkInterrupted(Driver):
+            def snapshot(self):
+                return HOME if self.index == 6 else super().snapshot()
+
+            def home_activity_proof(self, screen):
+                return 'verified_home_window' if screen is HOME else None
+
+        device = RemarkInterrupted()
+        result = run(device, require_remark_phone=True)
+        self.assertEqual(result['code'], 'wecom_remark_interrupted_by_home')
+        self.assertEqual(device.calls, device.expected_actions[:6])
+        self.assertFalse(result['remarkPhoneSet'])
+
     def test_observed_5013_add_remark_hint_is_filled_and_persisted(self):
         d=Driver();mapping={r.NAME_ID:'com.tencent.wework:id/d67',r.DESCRIPTION_ID:'com.tencent.wework:id/d4r',r.BACK_ID:'com.tencent.wework:id/o62'}
         d.pages=[replace(page,nodes=tuple(replace(n,name=mapping.get(n.name,n.name),

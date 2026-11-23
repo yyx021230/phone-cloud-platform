@@ -22,10 +22,10 @@ import wecom_invite_preview as w
 import wecom_remark_preview as remarks
 import wecom_startup_guards as startup
 import wecom_customer_invitation as invitation
-from wecom_rpc_budget import bound_rpc_transport
+from wecom_rpc_budget import RpcDeliveryUnknown, bound_rpc_transport, rpc_failure_details
 from wecom_diagnostics import ExecutionTrace
 from functools import wraps
-from wecom_cleanup import cleanup_reader, TEST as POCO_TEST, pid_command, parse_pids
+from wecom_cleanup import cleanup_reader, MAIN as POCO_MAIN, TEST as POCO_TEST, pid_command, parse_pids
 from wecom_call_trace import CallTrace, rpc_label
 import wecom_control_pipe as control_pipe
 
@@ -42,6 +42,8 @@ physical_bootstrap_hosts = None
 physical_bootstrap_runtime = None
 physical_bootstrap_causal = None
 causal_business_budget = None
+NOTICE_READ = threading.local()
+failure_capture = None
 
 
 def record_resources():
@@ -71,8 +73,11 @@ DEVICES = json.loads(Path(__file__).with_name("wecom_preview_devices.json").read
 def validate_config(value):
     allowed = {"taskId", "deviceId", "serial", "deviceNumber", "androidUser", "phoneNumber",
                "previewOnly", "agentId", "serverBaseUrl", "agentToken"}
-    if not isinstance(value, dict) or not allowed <= set(value) or set(value) - allowed - {"appSlot", "remarkName", "description", "mode", "claimDirectory", "physicalCleanup", "causalLease", "requireRemarkPhone"}:
+    if not isinstance(value, dict) or not allowed <= set(value) or set(value) - allowed - {"appSlot", "remarkName", "description", "mode", "claimDirectory", "physicalCleanup", "causalLease", "requireRemarkPhone", "reusePoco"}:
         raise SafeStop("invalid_preview_config")
+    if 'reusePoco' in value and (value['reusePoco'] is not True or 'physicalCleanup' not in value
+                                or value.get('requireRemarkPhone') is not True):
+        raise SafeStop('invalid_preview_config')
     if 'requireRemarkPhone' in value and type(value['requireRemarkPhone']) is not bool:
         raise SafeStop('invalid_wecom_remark_phone_requirement')
     mode = value.get("mode", "preview")
@@ -113,15 +118,44 @@ def remark_fingerprint(value):
     return hashlib.sha256(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def read_home_snapshot(observe, revalidate, *, sleep=time.sleep):
+    """Retry a fresh snapshot once. Never replay a UI action or the phase."""
+    try:
+        return observe()
+    except RpcDeliveryUnknown as error:
+        if rpc_failure_details(error.__cause__)["reason"] != "read_timeout":
+            raise
+        sleep(.25)
+        revalidate()
+        return observe()
+
+
 class PreviewRemarkEntryDriver(invitation.InvitationDriverMixin, remarks.PocoRemarkDriver):
     def __init__(self, poco, foreground, lease_valid, wake_if_needed=lambda: None):
         super().__init__(poco, foreground, lease_valid)
         self.wake_if_needed=wake_if_needed
+        self.recipient_read_revalidate = None
+        self.last_observed_page = None
 
     @observed('hierarchy.snapshot')
     def snapshot(self):
         self.wake_if_needed()
-        return super().snapshot()
+        if self.recipient_read_revalidate is not None:
+            self.last_observed_page = read_home_snapshot(super().snapshot, self.recipient_read_revalidate)
+        else:
+            self.last_observed_page = super().snapshot()
+        return self.last_observed_page
+
+    def home_snapshot(self, revalidate):
+        self.wake_if_needed()
+        self.last_observed_page = read_home_snapshot(super().snapshot, revalidate)
+        return self.last_observed_page
+
+    def snapshot_after_send(self):
+        # Record the page actually examined by the send verifier without waking
+        # the screen or using the pre-input retry path.
+        self.last_observed_page = super().snapshot()
+        return self.last_observed_page
 
     @observed('ui.action')
     def apply(self, action, expected_screen, phone, check_budget=lambda: None, context=None):
@@ -152,13 +186,16 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def budget():
     if CANCELLED.is_set() and not cleaning_up: raise SafeStop("preview_cancelled_no_replay")
+    if time.monotonic() >= getattr(NOTICE_READ, 'until', float('inf')):
+        raise SafeStop('invitation_observer_read_timeout')
     limit, code = trace.limit(deadline)
     if time.monotonic() >= limit: raise SafeStop(code)
 
 def io_timeout(maximum):
     budget()
     limit, _ = trace.limit(deadline)
-    return max(.001, min(maximum, limit-time.monotonic()))
+    return max(.001, min(maximum, limit-time.monotonic(),
+                         getattr(NOTICE_READ, 'until', float('inf'))-time.monotonic()))
 
 @observed('lease.read')
 def lease_valid():
@@ -281,6 +318,44 @@ def shell(cmd,keep=False):
   if not keep or sys.exc_info()[0] is not None:s.close()
  return out.decode('utf-8','replace')
 
+def read_failure_screenshot():
+    from wecom_failure_evidence import MAX_SOURCE_BYTES
+    raw = bytearray()
+    with contextlib.closing(connection()) as handle:
+        command(handle, 'host:transport:' + SERIAL)
+        command(handle, 'exec:screencap -p')
+        while True:
+            part = receive(handle, 65536)
+            if not part:
+                return bytes(raw)
+            raw.extend(part)
+            if len(raw) > MAX_SOURCE_BYTES:
+                raise SafeStop('failure_screenshot_too_large')
+
+
+def capture_leased_failure(driver):
+    from wecom_failure_evidence import capture_failure, unavailable
+
+    def context_matches():
+        if not lease_valid():
+            return None
+        package, user, activity = foreground_info()
+        if package != w.PACKAGE or user != selected_user or not activity.startswith(w.PACKAGE + '/'):
+            return None
+        focused = shell("dumpsys window | grep -E 'mCurrentFocus='")
+        windows = {line.strip() for line in focused.splitlines() if 'mCurrentFocus=Window{' in line}
+        if len(windows) == 1:
+            window = next(iter(windows))
+            if re.search(r'\bu' + str(selected_user) + r' com\.tencent\.wework/[^\s}]+\b', window):
+                return activity, window
+        return None
+
+    if driver is None:
+        return unavailable('page_not_observed'), None
+    return capture_failure(driver.last_observed_page, config['phoneNumber'],
+                           check_context=context_matches, screenshot=read_failure_screenshot,
+                           observe=lambda: w.PocoPreviewDriver.snapshot(driver), budget=budget)
+
 @observed('adb.host')
 def host(cmd):
  s=connection()
@@ -303,6 +378,59 @@ def foreground_info():
 def foreground():
  package,user,_=foreground_info()
  return package if user==selected_user else ''
+
+
+def invitation_observer_for(u, port):
+    """A second hierarchy-only HTTP session on OUR existing Poco forward.
+
+    No new instrumentation, ADB client, forward, APK, input or global SDK patch.
+    Read timeouts do not reconnect/replay. Session closes before Poco cleanup.
+    """
+    from wecom_rpc_session import LocalRpcSession
+    from wecom_invitation_observer import ParallelInvitationObserver
+    client = u.AndroidRpcClient('http://127.0.0.1:'+str(port))
+    client.set_timeout(1)
+    session = LocalRpcSession(client)
+    try:
+        bound_rpc_transport(client, 1)
+        original = client.transport.send
+        def read_only(request, timeout=None):
+            method = json.dumps(request.get('method')) if isinstance(request, dict) else ''
+            if (request.get('uri') != 'poco-uiautomation-framework' or 'dumpHierarchy' not in method
+                    or any(word in method.lower() for word in ('input', 'screen', 'setattr', 'select'))):
+                raise SafeStop('invitation_observer_rpc_not_read_only')
+            budget()
+            return original(request, timeout=io_timeout(1))
+        client.transport.send = read_only
+        remote = client.remote('poco-uiautomation-framework')
+        def read(source, until):
+            NOTICE_READ.until = until
+            try:
+                # Like existing subsequent hierarchy reads, this is read-only.
+                # Do not concurrently sample/consume the main thread's causal
+                # ticket or queue repeated cloud calls while input is in flight.
+                # Every input and final acknowledgement still validates the
+                # original server lease afresh in the main thread.
+                budget()
+                ticket = causal_business_budget
+                if (ticket is None or ticket.revoked or ticket.deadline is None
+                        or ticket.deadline-time.monotonic() <= 3):raise SafeStop('device_lease_lost')
+                before = foreground_info()
+                if before[:2] != (w.PACKAGE, selected_user):raise SafeStop('wrong_foreground_app')
+                # Direct dumper avoids RemotePocoHierarchy's reconnect decorator.
+                tree = remote.dumper.dumpHierarchy() if source == 'ui' else None
+                toasts = shell('dumpsys notification --noredact --package com.tencent.wework') if source == 'toast' else ''
+                if foreground_info()[:2] != before[:2]:raise SafeStop('invitation_observer_foreground_changed')
+                budget()
+                return dict(package=w.PACKAGE, androidUser=selected_user, hierarchy=tree, toasts=toasts)
+            finally:
+                del NOTICE_READ.until
+        return ParallelInvitationObserver([lambda until:read('toast',until), lambda until:read('ui',until)],
+            task_id=config['taskId'], android_user=selected_user,
+            operation=operation_fingerprint(config), read_seconds=2), session
+    except Exception:
+        session.close()
+        raise
 
 @observed('poco.health')
 def health(port):
@@ -445,12 +573,32 @@ def remove_reader_forward(port):
     finally: connection_socket.close()
 
 
-def run_host(value, diagnostic_stream=None, *, authority=None):
+def reusable_poco(enabled):
+    import psutil
+    from wecom_poco_reuse import PocoReuse
+    directory = Path(__file__).resolve().parent.parent / 'data' / 'wecom-poco'
+    if not enabled and not PocoReuse.cache_path(directory, SERIAL).is_file():
+        return None
+    boot = shell('cat /proc/sys/kernel/random/boot_id').strip()
+    if not re.fullmatch(r'[0-9a-fA-F-]{36}', boot):
+        return None
+    return PocoReuse(directory=directory,
+                     serial=SERIAL, boot_id=boot,
+                     adb_instance=f'{initial_adb}:{psutil.Process(initial_adb).create_time().hex()}',
+                     pids=reader_pids, start_token=lambda pid:process_start_token(shell('cat /proc/' + pid + '/stat')),
+                     forwards=reader_forwards, stop_main=lambda:mutate('am force-stop ' + POCO_MAIN),
+                     remove_forward=remove_reader_forward, healthy=health)
+
+
+def run_host(value, diagnostic_stream=None, *, authority=None, capture_failures=False):
     global config, SERIAL, selected_user, initial_adb, deadline, cleaning_up, trace, external_authority, resource_state, primary_failure, causal_business_budget
+    global failure_capture
     cleaning_up = False
+    capturing_failure = False
     primary_failure = None
     external_authority = None
     causal_business_budget = None
+    failure_capture = None
     resource_state = {'readerStarted':False, 'pid':'', 'startToken':'', 'forwards':[], 'cleanupConfirmed':None}
     trace = ExecutionTrace(diagnostic_stream, clock=lambda: time.monotonic())
     with trace.phase("configuration"):
@@ -468,6 +616,9 @@ def run_host(value, diagnostic_stream=None, *, authority=None):
     deadline = time.monotonic() + 210
     ports = []; instrument = None; owned_pid = ""; owned_start = ""; result = {}; reader_started = False
     rpc_session = None
+    reusable = None
+    cached_reader = None
+    reader_ready = False
     with trace.phase("adb_identity"):
         initial_adb = adb_identity()
     try:
@@ -477,7 +628,19 @@ def run_host(value, diagnostic_stream=None, *, authority=None):
                 raise SafeStop("requested_app_slot_missing")
             if "package:" not in shell("pm path com.netease.open.pocoservice"):
                 raise SafeStop("existing_poco_missing")
-            if reader_pids('com.netease.open.pocoservice') or reader_pids(POCO_TEST):
+            if config.get('physicalCleanup') and external_authority is None:
+                reusable = reusable_poco(config.get('reusePoco') is True)
+                cached_reader = reusable.read() if reusable else None
+            if cached_reader and (not config.get('reusePoco') or not reusable.reuse(cached_reader)):
+                if not reusable.retire(cached_reader):
+                    raise SafeStop('poco_recovery_unconfirmed')
+                reusable.discard()
+                cached_reader = None
+            if not config.get('reusePoco'):
+                reusable = None
+            if cached_reader:
+                reusable.save(cached_reader['pid'], cached_reader['start'], cached_reader['ports'], idle=False)
+            if not cached_reader and (reader_pids(POCO_MAIN) or reader_pids(POCO_TEST)):
                 raise SafeStop("poco_already_running")
             # Every run starts the exclusively leased account slot from scratch.
             # Stop only that Android user BEFORE Poco is
@@ -487,30 +650,51 @@ def run_host(value, diagnostic_stream=None, *, authority=None):
                 raise SafeStop("wecom_restart_rejected")
         screen_prepared = prepare_screen_before_poco()
         with trace.phase("poco_launch"):
-            for remote_port in (10080, 10081):
-                if not lease_valid(): raise SafeStop("device_lease_lost")
-                ports.append(int(host("host-serial:"+SERIAL+":forward:tcp:0;tcp:"+str(remote_port))))
-                resource_state['forwards'] = list(zip(ports,(10080,10081)))
+            if cached_reader:
+                ports = cached_reader['ports']
+                owned_pid, owned_start = cached_reader['pid'], cached_reader['start']
+                reader_started = True
+                resource_state.update(readerStarted=True,pid=owned_pid,startToken=owned_start,
+                                      forwards=list(zip(ports,(10080,10081))))
                 record_resources()
-            reader_started = True  # Set BEFORE delivery; a failed ACK can still have started it.
-            resource_state['readerStarted'] = True
-            record_resources()
-            response = mutate("am start -n com.netease.open.pocoservice/.TestActivity")
-            if any(marker in response for marker in ("Error", "Exception", "Permission Denial")):
-                raise SafeStop("poco_start_rejected")
-            # Establish ownership before instrumentation health checks can fail.
-            owned_pid = shell("pidof com.netease.open.pocoservice").strip()
-            pid_until = min(deadline, time.monotonic()+3)
-            while not owned_pid and time.monotonic() < pid_until:
-                budget(); time.sleep(.2)
-                owned_pid = shell("pidof com.netease.open.pocoservice").strip()
-            if not re.fullmatch(r"\d+", owned_pid): raise SafeStop("poco_owner_unconfirmed")
-            owned_start = process_start_token(shell("cat /proc/"+owned_pid+"/stat"))
-            resource_state.update(pid=owned_pid,startToken=owned_start)
-            record_resources()
-            if not owned_start: raise SafeStop("poco_owner_unconfirmed")
-            if not lease_valid(): raise SafeStop("device_lease_lost")
-            instrument = shell("am instrument -w -e debug false -e class com.netease.open.pocoservice.InstrumentedTestAsLauncher com.netease.open.pocoservice/androidx.test.runner.AndroidJUnitRunner", keep=True)
+            else:
+                for remote_port in (10080, 10081):
+                    if not lease_valid(): raise SafeStop("device_lease_lost")
+                    ports.append(int(host("host-serial:"+SERIAL+":forward:tcp:0;tcp:"+str(remote_port))))
+                    resource_state['forwards'] = list(zip(ports,(10080,10081)))
+                    record_resources()
+                reader_started = True  # A failed ACK can still have started it.
+                resource_state['readerStarted'] = True
+                record_resources()
+                response = mutate("am start -n com.netease.open.pocoservice/.TestActivity")
+                if any(marker in response for marker in ("Error", "Exception", "Permission Denial")):
+                    raise SafeStop("poco_start_rejected")
+                candidates = reader_pids(POCO_MAIN)
+                pid_until = min(deadline, time.monotonic()+3)
+                while not candidates and time.monotonic() < pid_until:
+                    budget(); time.sleep(.2)
+                    candidates = reader_pids(POCO_MAIN)
+                if len(candidates) != 1:
+                    raise SafeStop("poco_owner_unconfirmed")
+                owned_pid = candidates[0]
+                owned_start = process_start_token(shell("cat /proc/"+owned_pid+"/stat"))
+                resource_state.update(pid=owned_pid,startToken=owned_start)
+                record_resources()
+                if not owned_start: raise SafeStop("poco_owner_unconfirmed")
+                if not lease_valid(): raise SafeStop("device_lease_lost")
+                arguments = (" -e debug false -e class com.netease.open.pocoservice.InstrumentedTestAsLauncher"
+                             " com.netease.open.pocoservice/androidx.test.runner.AndroidJUnitRunner")
+                command_text = "am instrument -w" + arguments
+                if reusable and shell('command -v nohup').strip() == '/system/bin/nohup':
+                    # The waiting Android am process owns UiAutomation. Keep
+                    # it on the phone without tying it to this worker's socket.
+                    started = '__WECOM_POCO_BACKGROUND_V1__'
+                    response = mutate(f'nohup {command_text} </dev/null >/dev/null 2>&1 & echo {started}')
+                    if started not in response.splitlines():
+                        raise SafeStop("poco_start_rejected")
+                else:
+                    reusable = None
+                    instrument = shell(command_text, keep=True)
         with trace.phase("poco_health"):
             until = min(deadline, time.monotonic()+12)
             while time.monotonic()<until and not health(ports[0]): time.sleep(.3)
@@ -518,9 +702,12 @@ def run_host(value, diagnostic_stream=None, *, authority=None):
             # new instance only while our exclusive lease still holds, before a
             # failed health check exits. Instance tokens protect cleanup identity;
             # they are not interpreted as application launch chronology.
-            current_pid = shell("pidof com.netease.open.pocoservice").strip()
+            candidates = reader_pids(POCO_MAIN)
+            if len(candidates) != 1:
+                raise SafeStop("poco_owner_changed")
+            current_pid = candidates[0]
             if current_pid != owned_pid:
-                if not re.fullmatch(r"\d+", current_pid) or not lease_valid():
+                if cached_reader or not lease_valid():
                     raise SafeStop("poco_owner_changed")
                 current_start = process_start_token(shell("cat /proc/"+current_pid+"/stat"))
                 if not current_start:
@@ -528,7 +715,14 @@ def run_host(value, diagnostic_stream=None, *, authority=None):
                 owned_pid, owned_start = current_pid, current_start
                 resource_state.update(pid=owned_pid,startToken=owned_start)
                 record_resources()
+            if cached_reader and not reusable.owned(cached_reader): raise SafeStop("poco_owner_changed")
             if not health(ports[0]): raise SafeStop("poco_not_ready")
+            if reusable:
+                try:
+                    reusable.save(owned_pid, owned_start, ports, idle=False)
+                except OSError:
+                    reusable = None  # A missing cache must fall back to task-owned teardown.
+            reader_ready = True
         with trace.phase("wecom_launch"):
             activities = shell("cmd package resolve-activity --brief --user %d com.tencent.wework"%selected_user).splitlines()
             launch = activities[-1].strip() if activities else ""
@@ -545,6 +739,8 @@ def run_host(value, diagnostic_stream=None, *, authority=None):
                 import poco.drivers.android.uiautomation as u
             with calls.call('rpc.client'):
                 def rpc_failed(error):
+                    if capturing_failure:
+                        return
                     trace.record_rpc_failure(error)
                     observer=getattr(external_authority,'observe_rpc_failure',None)
                     if observer is not None:observer(dict(trace.transport_failure),dict(resource_state))
@@ -595,14 +791,26 @@ def run_host(value, diagnostic_stream=None, *, authority=None):
             driver=PreviewRemarkEntryDriver(poco,foreground,lease_valid,wake_guard.ensure_awake)
             if authority is not None:driver.before_action_difference=authority.observe_difference
         wait_for_wecom_foreground(poco)
+        scoped_201 = config["deviceNumber"] == "201" and selected_user == 0
+
+        def revalidate_scoped_read():
+            budget()
+            if not lease_valid(): raise SafeStop("device_lease_lost")
+            if adb_identity() != initial_adb: raise SafeStop("adb_process_changed")
+            if foreground() != w.PACKAGE: raise SafeStop("wrong_foreground_app")
+            budget()
+
         with trace.phase("home_navigation", 60, "home_navigation_timeout"):
+            home_snapshot = (lambda: driver.home_snapshot(revalidate_scoped_read)) if scoped_201 else driver.snapshot
             until=min(deadline,time.monotonic()+60); home=False; update_dismissed=False; blank_frames=0; home_steps=0
             while home_steps < 20:
                 budget()
                 if time.monotonic()>=until: raise SafeStop("home_navigation_timeout")
-                page=driver.snapshot(); w.guard(page)
+                page=home_snapshot(); w.guard(page)
                 if authority is not None:authority.observe_page('home',page)
-                observed=any_snapshot(poco)
+                # 201's startup update markers are already in the guarded
+                # tree. An immediate duplicate dump can stall the reader.
+                observed=page if scoped_201 else any_snapshot(poco)
                 if config['deviceNumber'] == '25' and selected_user == 0 and startup.is_observed_25_loading(config['deviceNumber'],selected_user,foreground_info(),page):
                     time.sleep(.3);continue
                 home_steps += 1
@@ -617,12 +825,12 @@ def run_host(value, diagnostic_stream=None, *, authority=None):
                     startup_click(poco,w.PACKAGE,lambda current:all(current.has(v) for v in ("发现新版本","立即更新","取消")),lambda n:n.kind in ("android.widget.Button","android.widget.TextView") and n.text=="取消")
                     update_dismissed=True; continue
                 if w.is_home(page) and not w.is_menu(page):
-                    second=driver.snapshot();w.guard(second)
+                    second=home_snapshot();w.guard(second)
                     if w.is_home(second) and not w.is_menu(second):home=True;break
                     continue
                 def return_back():
                     with calls.call('ui.return_back'):mutate('input keyevent 4')
-                if w.return_from_customer_detail(page,snapshot=driver.snapshot,foreground=foreground,
+                if w.return_from_customer_detail(page,snapshot=home_snapshot,foreground=foreground,
                         back=return_back,check_budget=budget):
                     time.sleep(.3);continue
                 test_search=False
@@ -639,7 +847,7 @@ def run_host(value, diagnostic_stream=None, *, authority=None):
                             raise SafeStop('qa_empty_page_captured')
                     # A blank startup frame may settle; no writes on unknown pages.
                     time.sleep(.3); continue
-                if driver.snapshot()!=page or foreground()!=w.PACKAGE: raise SafeStop("home_navigation_page_changed")
+                if home_snapshot()!=page or foreground()!=w.PACKAGE: raise SafeStop("home_navigation_page_changed")
                 if invitation_return and not startup.is_observed_25_invite_foreground(config["deviceNumber"],selected_user,foreground_info()):
                     raise SafeStop("initial_invite_activity_changed")
                 with calls.call('ui.return_back'):mutate("input keyevent 4")
@@ -648,7 +856,12 @@ def run_host(value, diagnostic_stream=None, *, authority=None):
         remaining=min(120,deadline-time.monotonic()-10)
         if remaining<10:raise SafeStop("preview_job_budget_exhausted")
         with trace.phase("recipient_search"):
-            result=remarks.run_customer_preview(driver,{"phoneNumber":config["phoneNumber"],"remarkName":config["remarkName"],"description":config["description"]},timeout=remaining,max_reads=100,replace_name=config.get("mode") == "send" or config.get('requireRemarkPhone') is True,require_remark_phone=config.get('requireRemarkPhone',False))
+            if scoped_201:
+                driver.recipient_read_revalidate = revalidate_scoped_read
+            try:
+                result=remarks.run_customer_preview(driver,{"phoneNumber":config["phoneNumber"],"remarkName":config["remarkName"],"description":config["description"]},timeout=remaining,max_reads=100,replace_name=config.get("mode") == "send" or config.get('requireRemarkPhone') is True,require_remark_phone=config.get('requireRemarkPhone',False))
+            finally:
+                driver.recipient_read_revalidate = None
             if result.get('status') in ('blocked','stopped') and not trace.failure_phase:
                 trace.failure_phase = 'recipient_search'
                 trace.emit('recipient_search', 'error')
@@ -656,7 +869,13 @@ def run_host(value, diagnostic_stream=None, *, authority=None):
             raise SafeStop('remark_phone_not_verified')
         if config.get("mode") == "send":
             with trace.phase("invitation_send"):
-                result=invitation.send_once(driver,result,claim_invitation,budget,observe_application_ack=config.get('requireRemarkPhone') is True)
+                # The user-approved completion rule no longer requires a toast.
+                # Keep the original one-use sender claim and fresh lease guards.
+                result=invitation.send_once(driver,result,claim_invitation,budget,
+                    observe_application_ack=config.get('requireRemarkPhone') is True,
+                    expected_phone=config['phoneNumber'] if config.get('requireRemarkPhone') is True else None,
+                    return_context=dict(taskId=config['taskId'],androidUser=selected_user,
+                        operationFingerprint=operation_fingerprint(config)) if config.get('requireRemarkPhone') is True else None)
         if result.get("status")=="ready_before_send" and not lease_valid():
             result.update(status="blocked",code="device_lease_lost")
         code=result.get("code") or ("preview_ready" if result.get("status")=="ready_before_send" else "preview_stopped")
@@ -665,30 +884,71 @@ def run_host(value, diagnostic_stream=None, *, authority=None):
         if config.get('requireRemarkPhone') is True:output['remarkPhoneSet']=result.get('remarkPhoneSet') is True
         if result.get('invitationRequestConfirmed') is True and result.get('invitationRequestProof')=='wecom_system_dialog_v1':
             output.update(invitationRequestConfirmed=True,invitationRequestProof='wecom_system_dialog_v1')
+        from wecom_invitation_observer import valid_evidence, PROOF
+        if (result.get('invitationRequestConfirmed') is True and result.get('invitationRequestProof') == PROOF
+                and valid_evidence(result.get('invitationRequestEvidence'), config['taskId'], selected_user,
+                                   operation_fingerprint(config))):
+            output.update(invitationRequestConfirmed=True, invitationRequestProof=PROOF,
+                          invitationRequestEvidence=result['invitationRequestEvidence'])
+        from wecom_send_return import valid_evidence as valid_return_evidence, PROOF as RETURN_PROOF
+        if (result.get('invitationRequestConfirmed') is True and result.get('invitationRequestProof') == RETURN_PROOF
+                and valid_return_evidence(result.get('invitationRequestEvidence'),config['taskId'],selected_user,
+                                          operation_fingerprint(config))):
+            output.update(invitationRequestConfirmed=True,invitationRequestProof=RETURN_PROOF,
+                          invitationRequestEvidence=result['invitationRequestEvidence'])
         if code=='wecom_add_friend_too_frequent':
             output.update(addFriendLimitConfirmed=True,addFriendLimitProof='wecom_system_dialog_v1')
         return output
     finally:
-        if 'output'in locals()and output.get('previewStatus')=='blocked':
+        worker_failed = sys.exc_info()[0] is not None
+        needs_evidence = 'output' in locals() and (
+            output['previewStatus'] == 'blocked' or
+            (output['previewStatus'] == 'send_attempted' and not output.get('invitationRequestConfirmed'))
+        )
+        if needs_evidence:
             primary_failure=output.get('previewCode')
+            if output['previewStatus'] == 'send_attempted' and not trace.failure_phase:
+                trace.failure_phase = 'invitation_send'
+                trace.emit('invitation_send', 'error')
         elif isinstance(sys.exc_info()[1],(SafeStop,w.StopPreview)):
             candidate=str(sys.exc_info()[1])
             if re.fullmatch(r'[a-z][a-z0-9_]{0,99}',candidate):primary_failure=candidate
+        if capture_failures and (worker_failed or needs_evidence):
+            capturing_failure = True
+            try:
+                # Runs after the last business action and before any cleanup.
+                deadline = min(deadline + 4, time.monotonic() + 4)
+                failure_capture = capture_leased_failure(locals().get('driver'))
+            except Exception:
+                failure_capture = ({'state': 'unavailable', 'reason': 'read_unavailable'}, None)
+            finally:
+                capturing_failure = False
         cleaning_up = True
         deadline = time.monotonic() + 12
         trace.emit("cleanup", "begin")
         if rpc_session is not None:
             try:rpc_session.close()
-            except Exception:pass  # Reader cleanup below must still retire owned resources.
-        with calls.call('cleanup.reader'):
-            cleanup_ok = cleanup_reader(serial=SERIAL,
-                ports=list(zip(ports, (10080, 10081))), owned_pid=owned_pid, owned_start=owned_start,
-                reader_started=reader_started, pids=reader_pids,
-                start_token=lambda pid:process_start_token(shell('cat /proc/' + pid + '/stat')),
-                stop_main=lambda:shell('am force-stop com.netease.open.pocoservice'),
-                close_instrument=lambda:instrument.close() if instrument else None,
-                forwards=reader_forwards, remove_forward=remove_reader_forward)
-        if not cleanup_ok and "output" in locals():
+            except Exception:worker_failed = True
+        keep_reader = reusable is not None and reader_ready and not worker_failed and not CANCELLED.is_set() and not trace.transport_failure
+        if keep_reader:
+            try:
+                reusable.save(owned_pid, owned_start, ports, idle=True)
+            except OSError:
+                keep_reader = False
+        cleanup_ok = keep_reader
+        if not keep_reader:
+            with calls.call('cleanup.reader'):
+                cleanup_ok = cleanup_reader(serial=SERIAL,
+                    ports=list(zip(ports, (10080, 10081))), owned_pid=owned_pid, owned_start=owned_start,
+                    reader_started=reader_started, pids=reader_pids,
+                    start_token=lambda pid:process_start_token(shell('cat /proc/' + pid + '/stat')),
+                    stop_main=lambda:shell('am force-stop com.netease.open.pocoservice'),
+                    close_instrument=lambda:instrument.close() if instrument else None,
+                    forwards=reader_forwards, remove_forward=remove_reader_forward)
+                if reusable and cleanup_ok and reader_started:
+                    try: reusable.discard()
+                    except OSError: pass  # The next worker will recheck identity.
+        if not cleanup_ok and "output" in locals() and not config.get('reusePoco'):
             output.update(previewStatus="blocked",previewCode="preview_cleanup_unconfirmed")
         trace.cleanup(cleanup_ok)
         resource_state['cleanupConfirmed'] = cleanup_ok
@@ -705,11 +965,12 @@ def start_control_monitor(stream):
 
 
 def main(keep_diagnostic_watchdog=False):
-    global trace, calls
+    global trace, calls, failure_capture
     previous_calls = calls
     trace = ExecutionTrace(sys.stderr, clock=lambda: time.monotonic())
     calls = CallTrace(sys.stderr, clock=lambda: time.monotonic())
     calls.start()
+    failure_capture = None
     diagnostic_stream = sys.stderr
     try:
         raw=control_pipe.read_line(sys.stdin,16384)
@@ -718,7 +979,7 @@ def main(keep_diagnostic_watchdog=False):
         start_control_monitor(sys.stdin)
         # Discard dependency diagnostics rather than accumulating sensitive UI.
         with open(os.devnull,"w") as sink,contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):
-            output=run_host(value, diagnostic_stream)
+            output=run_host(value, diagnostic_stream, capture_failures=True)
     except (SafeStop,w.StopPreview) as error:
         code=str(error)
         if not re.fullmatch(r"[a-z0-9_]{1,100}",code):code="preview_stopped"
@@ -726,6 +987,18 @@ def main(keep_diagnostic_watchdog=False):
     except Exception:
         output={"previewStatus":"blocked","previewCode":"preview_executor_error_no_replay","invitationSent":False,"remarkSaveStatus":"unknown"}
     output['diagnostic'] = {'wecomExecution': trace.summary()}
+    if failure_capture:
+        details, screenshot = failure_capture
+        if primary_failure:
+            details['originalCode'] = primary_failure
+        output['diagnostic']['wecomFailureCapture'] = details
+        if screenshot:
+            output['screenshot'] = screenshot
+    elif output['previewStatus'] == 'blocked':
+        output['diagnostic']['wecomFailureCapture'] = {
+            'state': 'unavailable',
+            'reason': 'cleanup_only' if output['previewCode'] == 'preview_cleanup_unconfirmed' else 'page_not_observed',
+        }
     calls.flush_tail()
     calls.emit({'kind': 'lifecycle', 'event': 'before_final_json'}, essential=True)
     calls.sample()

@@ -2,6 +2,7 @@
 import datetime
 import json
 import math
+import os
 import re
 import sys
 import threading
@@ -112,6 +113,8 @@ def execute(value,*,cancelled=lambda:False,clock=time.monotonic,wall=time.time,r
 def main():
     cancelled=threading.Event()
     try:
+        if os.environ.get('PHONECLOUD_WECOM_PROOF_READY')=='1':
+            print('wecom-proof-ready-v1',flush=True)
         raw=read_line(sys.stdin,32768)
         if len(raw)>32768:raise VerifyStop('wecom_cleanup_config_invalid')
         value=json.loads(raw);start(sys.stdin,cancelled)

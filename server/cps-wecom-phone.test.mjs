@@ -167,7 +167,8 @@ test('configuration rejects duplicate account phones, mixed routing, shared slot
 
 test('new single-account phones: signed list, dispatch, timeout retry and callback retry stay independent',async t=>{
   const rows=[{wecom_phone:'13900139200',deviceNumber:'200',appSlot:'main',bindingVerified:true},
-    {wecom_phone:'13900139202',deviceNumber:'202',appSlot:'main',bindingVerified:true}];
+    {wecom_phone:'13900009202',deviceNumber:'202',appSlot:'main',bindingVerified:true},
+    {wecom_phone:'13900009201',deviceNumber:'201',appSlot:'main',bindingVerified:true}];
   const deviceRows=rows.map(m=>({deviceNumber:m.deviceNumber,deviceName:m.deviceNumber,deviceId:'adb:synthetic'+m.deviceNumber,
     listed:true,online:true,adbOnline:true,agentOnline:true,busy:false,available:true,wecomAllowed:true,remarkPhoneReady:true,appSlots:[{appSlot:'main'}]}));
   const f=await fixture(t,{rows,deviceRows,callbackFailures:1});
@@ -180,9 +181,11 @@ test('new single-account phones: signed list, dispatch, timeout retry and callba
   assert.equal(f.submitted.length,1);
   deviceRows[0].busy=true;deviceRows[0].available=false;
   assert.equal((await f.post(ROUTES.dispatch,{...input(2n,rows[1].wecom_phone),phone:'13800138002'})).body.success,true);await f.service.tick();
-  assert.deepEqual(f.submitted.map(l=>[l.target.deviceNumber,l.target.appSlot]),[['200','main'],['202','main']]);
+  assert.equal((await f.post(ROUTES.dispatch,{...input(3n,rows[2].wecom_phone),phone:'13800008003'})).body.success,true);await f.service.tick();
+  assert.deepEqual(f.submitted.map(l=>[l.target.deviceNumber,l.target.appSlot]),[['200','main'],['202','main'],['201','main']]);
   assert.equal(f.submitted[0].input.phone,'13800138001');assert.equal(f.submitted[0].input.wecom_phone,rows[0].wecom_phone);
   await f.finish('2');assert.equal(f.callbacks.length,1);f.advance(5000);await f.service.tick();
-  assert.equal(f.callbacks.length,2);assert.equal(f.submitted.length,2);
+  assert.equal(f.callbacks.length,2);assert.equal(f.submitted.length,3);
   assert.equal(f.jobs.get('1').status,'running');
+  assert.equal(f.jobs.get('3').status,'running');
 });

@@ -137,4 +137,35 @@ class PhysicalVerifyTests(unittest.TestCase):
             with self.assertRaisesRegex(VerifyStop,'wecom_adb_read_command_invalid'):adb.command(sock,command)
         self.assertFalse(sock.sent)
 
+
+class WecomReaderReadinessTests(unittest.TestCase):
+    def test_absence_requires_two_fresh_passes_and_signed_runtime(self):
+        from unittest.mock import Mock
+        from wecom_reader_readiness import MAIN, TEST, readers_absent
+
+        identity = Mock()
+        reader = Mock()
+        reader.pids.side_effect = [[], [], [], []]
+        create_reader = Mock(return_value=reader)
+        self.assertTrue(readers_absent('fixture200', identity_factory=lambda: identity,
+                                      adb_factory=create_reader, sleep=lambda _: None))
+        self.assertEqual([call.args[0] for call in reader.pids.call_args_list], [MAIN, TEST, MAIN, TEST])
+        self.assertEqual(create_reader.call_args.kwargs['operation_guard'], identity.check)
+        identity.check.assert_called_once_with()
+
+    def test_existing_process_and_attestation_failure_never_clear_fault(self):
+        from unittest.mock import Mock
+        from wecom_reader_readiness import VerifyStop, readers_absent
+
+        reader = Mock()
+        reader.pids.side_effect = [[], [], ['1234']]
+        self.assertFalse(readers_absent('fixture200', identity_factory=Mock(),
+                                       adb_factory=Mock(return_value=reader), sleep=lambda _: None))
+        create_reader = Mock()
+        with self.assertRaisesRegex(VerifyStop, 'changed'):
+            readers_absent('fixture200', identity_factory=Mock(side_effect=VerifyStop('runtime_changed')),
+                           adb_factory=create_reader)
+        create_reader.assert_not_called()
+
+
 if __name__=='__main__':unittest.main()

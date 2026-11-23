@@ -105,11 +105,12 @@ test("marks an unresolvable owner as unknown", () => {
   assert.equal(occupancy.ownerVisible, false);
 });
 
-test("pending WeCom cleanup is explicit and exposes no raw process or binding fields", () => {
+test("old WeCom maintenance is a device fault with no owner or raw process fields", () => {
   const lock = { lockId: "fixture", lockType: "wecom_physical_cleanup", status: "cleanup_pending", physicalCleanup: {
     phase: "maintenance", hosts: [{ pid: 98765, creationToken: "private-token" }], binding: { nonce: "private-nonce", serial: "private-serial" }
   } };
   const row = buildDeviceOccupancy({ lock });
-  assert.equal(row.label, "企微清理待确认 · 需单机维护"); assert.equal(row.cleanup.phase, "maintenance");
+  assert.equal(row.label, "企微设备异常 · 需单机核查"); assert.equal(row.cleanup.phase, "maintenance");
+  assert.equal(row.deviceFault, true); assert.equal(row.ownerLabel, ""); assert.equal(row.taskId, "");
   for (const secret of ["98765", "private-token", "private-nonce", "private-serial"]) assert.ok(!JSON.stringify(row).includes(secret));
 });

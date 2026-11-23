@@ -25,10 +25,19 @@ SEND = "发送添加邀请"
 OBSERVED_HOME_MENU = "com.tencent.wework:id/nt3"
 # Additional + controls visually confirmed on 157, 59 and 93.
 # Require the full home context and top-right unique enabled control below.
-OBSERVED_HOME_MENUS = (OBSERVED_HOME_MENU, "com.tencent.wework:id/o70", "com.tencent.wework:id/ns5", "com.tencent.wework:id/ns8", "com.tencent.wework:id/n30", "com.tencent.wework:id/nd7")
+OBSERVED_HOME_MENUS = (OBSERVED_HOME_MENU, "com.tencent.wework:id/o70", "com.tencent.wework:id/o7b", "com.tencent.wework:id/ns5", "com.tencent.wework:id/ns8", "com.tencent.wework:id/n30", "com.tencent.wework:id/nd7")
+OBSERVED_ALERT_SHORTCUTS = ("com.tencent.wework:id/o70", "com.tencent.wework:id/o7b")
 OBSERVED_PHONE_SEARCH_VIEW = "com.tencent.wework:id/m0f"
+OBSERVED_PHONE_SEARCH_VIEWS = (OBSERVED_PHONE_SEARCH_VIEW, "com.tencent.wework:id/m0r")
+# The Vivo keyboard exposes its own EditText in the Poco hierarchy.
+VIVO_IME_COMPOSING_EDITOR = "com.vivo.ai.ime:id/composing_text"
+OBSERVED_PROGRESS_VIEWS = ("com.tencent.wework:id/krm", "com.tencent.wework:id/krw")
 OBSERVED_PROFILE_DESCRIPTION = "com.tencent.wework:id/csu"
-OBSERVED_PROFILE_DESCRIPTIONS = (OBSERVED_PROFILE_DESCRIPTION, "com.tencent.wework:id/cxu", "com.tencent.wework:id/cso", "com.tencent.wework:id/csn", "com.tencent.wework:id/cii", "com.tencent.wework:id/cm0")
+OBSERVED_PROFILE_DESCRIPTIONS = (
+    OBSERVED_PROFILE_DESCRIPTION, "com.tencent.wework:id/cxu", "com.tencent.wework:id/cso",
+    "com.tencent.wework:id/csn", "com.tencent.wework:id/cii", "com.tencent.wework:id/cm0",
+    "com.tencent.wework:id/cy1",  # V2156A WeCom 5.0.13 after saving a description.
+)
 NODE_TYPES = ("android.widget.TextView", "android.widget.Button",
               "android.widget.ImageView", "android.widget.ImageButton",
               "android.widget.EditText", "android.widget.SearchView", "android.view.View",
@@ -168,15 +177,15 @@ def is_add_page(screen):
 
 
 def is_phone_editor(node):
-    return (node.kind == "android.widget.EditText" or
-            (node.kind == "android.widget.SearchView" and node.name == OBSERVED_PHONE_SEARCH_VIEW))
+    return ((node.kind == "android.widget.EditText" and node.name != VIVO_IME_COMPOSING_EDITOR) or
+            (node.kind == "android.widget.SearchView" and node.name in OBSERVED_PHONE_SEARCH_VIEWS))
 
 
 def is_observed_progress(screen):
     """Observed WeCom modal only; never treat an arbitrary page as loading."""
     nodes = [n for n in screen.nodes if n.visible and not is_system_status_indicator(n)]
     progress = [n for n in nodes if n.kind == "android.widget.TextView"
-                and n.name == "com.tencent.wework:id/krm"
+                and n.name in OBSERVED_PROGRESS_VIEWS
                 and n.text in ("查找中", "请稍候…")]
     return (screen.package == PACKAGE and len(progress) == 1 and len(nodes) <= 3
             and all(n.kind not in ("android.widget.EditText", "android.widget.Button")
@@ -301,8 +310,9 @@ def resolve_action(action, screen, phone):
         return unique(screen.matching(lambda n: (
             (n.kind in ("android.widget.ImageView", "android.widget.ImageButton", "android.widget.Button")
              and any(n.labeled(v) for v in ("+", "更多", "添加")))
-            or (n.kind == "android.widget.TextView" and n.name in OBSERVED_HOME_MENUS
-                and not n.text and not n.desc))
+            or (n.kind == "android.widget.TextView" and not n.text
+                and (n.name in OBSERVED_HOME_MENUS and not n.desc
+                     or n.name in OBSERVED_ALERT_SHORTCUTS and n.desc == "快捷操作，有新提醒，按钮")))
             and n.position[0] > 0.75 and n.position[1] < 0.18))
     if action == "open_add" and is_menu(screen):
         return unique(screen.matching(lambda n: n.labeled("添加客户") or n.labeled("加微信")))
@@ -333,7 +343,7 @@ def resolve_action(action, screen, phone):
 
 def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: False,
                 clock=time.monotonic, sleep=time.sleep):
-    """Single traversal. A timed-out action is never blindly repeated.
+    """One bounded preview. Only a proven return to home can reopen the search.
 
     driver.snapshot() -> Screen; driver.apply(action, expected_screen, phone).
     apply MUST revalidate the lease, foreground, screen and closed action policy.
@@ -350,6 +360,10 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
     search_progress_seen = False
     returned_search_frame = None
     returned_search_count = 0
+    original_home = None
+    returned_home = None
+    reopened_search = False
+    home_activity_proof = getattr(driver, "home_activity_proof", None)
 
     def result(status, code):
         return {"workflowVersion": WORKFLOW, "status": status, "code": code,
@@ -383,9 +397,31 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
                     search_progress_seen = True
                     returned_search_frame = None
                     returned_search_count = 0
+                    returned_home = None
                 sleep(0.25)
                 continue
             reads += 1
+            if stage == "profile" and search_progress_seen and home_activity_proof is not None:
+                home = home_activity_proof(screen)
+                if home is not None:
+                    if home == returned_home:
+                        if home != original_home:
+                            raise StopPreview("wecom_search_home_window_changed")
+                        if reopened_search:
+                            raise StopPreview("wecom_search_repeated_home_return")
+                        # The acknowledged search closed to the actual home window.
+                        # No customer or remark was opened. Re-enter once within this task.
+                        reopened_search = True
+                        stage = "entry"
+                        home_menu_frame = empty_input_frame = search_input_frame = None
+                        search_progress_seen = False
+                        returned_search_frame = None
+                        returned_search_count = 0
+                        events.append({"step": "search_reopened_from_verified_home"})
+                    returned_home = home
+                    sleep(0.25)
+                    continue
+                returned_home = None
             if screen.has(SEND):
                 if stage != "preview" or not target_verified:
                     raise StopPreview("preview_target_unverified")
@@ -404,6 +440,8 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
                 elif is_add_page(screen):
                     action, next_stage = "open_search", "search"
                 elif is_home(screen):
+                    if original_home is None and home_activity_proof is not None:
+                        original_home = home_activity_proof(screen)
                     guard_observation=getattr(driver,'guard_input_observation',None)
                     if guard_observation is not None:guard_observation()
                     check_budget();resolve_action('open_menu',screen,phone)

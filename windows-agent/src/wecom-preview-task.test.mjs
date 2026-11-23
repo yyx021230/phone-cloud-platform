@@ -16,6 +16,17 @@ function childFixture(output, exitCode=0) {
   };
   return {spawnChild,values:()=>({args,input})};
 }
+test('prearmed acknowledgement survives child transport only for its original task and Android user',async()=>{
+  const evidence={version:1,taskId:task.taskId,androidUser:0,operationFingerprint:'a'.repeat(64),source:'android_toast_queue',noticeSha256:'b'.repeat(64),observedAfterClickMs:20,prearmed:true,samples:1};
+  const raw={previewStatus:'send_attempted',previewCode:'invitation_request_acknowledged',sendStatus:'unknown',invitationSent:null,remarkSaveStatus:'confirmed',remarkPhoneSet:true,invitationRequestConfirmed:true,invitationRequestProof:'wecom_prearmed_ack_v1',invitationRequestEvidence:evidence};
+  const sending={...task,payload:{...task.payload,mode:'send',previewOnly:false,requireRemarkPhone:true}};
+  for(const mutation of [{},{taskId:'different'},{androidUser:999}]){
+    const output={...raw,invitationRequestEvidence:{...evidence,...mutation}};
+    const fixture=childFixture(output),r=await runWecomPreviewTask(sending,{config,agentDir:'/fixture',spawnChild:fixture.spawnChild});
+    assert.equal(r.invitationRequestConfirmed,Object.keys(mutation).length?undefined:true);
+    assert.equal(r.sendStatus,'unknown');assert.equal(r.invitationSent,null);
+  }
+});
 test("preview child receives secrets only on stdin and exposes only bounded public fields", async()=>{
   const fixture=childFixture({previewStatus:"ready_before_send",previewCode:"preview_ready",invitationSent:false,remarkSaveStatus:"confirmed",privateField:"must disappear"});
   const result=await runWecomPreviewTask(task,{config,agentDir:"/fixture",spawnChild:fixture.spawnChild});
@@ -27,6 +38,34 @@ test("uncertain remark state remains blocked without replay",async()=>{
   const fixture=childFixture({previewStatus:"blocked",previewCode:"remark_persistence_unconfirmed",invitationSent:false,remarkSaveStatus:"unknown"});
   const result=await runWecomPreviewTask(task,{config,agentDir:"/fixture",spawnChild:fixture.spawnChild});
   assert.equal(result.previewStatus,"blocked");assert.equal(result.remarkSaveStatus,"unknown");
+});
+
+test("failure screenshot and fixed page facts cross the worker pipe without changing the original result", async () => {
+  const dataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=";
+  const shot = { mimeType: "image/png", dataUrl, width: 1, height: 1, sizeBytes: Buffer.from(dataUrl.split(",")[1], "base64").length,
+    capturedAt: "2026-11-20T10:15:00.000+00:00" };
+  const raw = { previewStatus: "blocked", previewCode: "profile_phone_mismatch", invitationSent: false, remarkSaveStatus: "not_attempted",
+    screenshot: shot, diagnostic: { wecomFailureCapture: { state: "captured", labels: ["profile", task.payload.phoneNumber],
+      originalCode: "profile_phone_mismatch", targetNumberVisible: false } } };
+  const result = await runWecomPreviewTask(task, { config, agentDir: "/fixture", spawnChild: childFixture(raw).spawnChild });
+  assert.equal(result.previewCode, "profile_phone_mismatch");
+  assert.equal(result.invitationSent, false);
+  assert.equal(result.screenshot.dataUrl, dataUrl);
+  assert.deepEqual(result.diagnostic.wecomFailureCapture.labels, ["profile"]);
+  assert.match(result.uiSnapshot, /目标号码可见 否/);
+  assert.ok(!JSON.stringify(result).includes(task.payload.phoneNumber));
+  for (const [overrides, reason] of [
+    [{ screenshot: { ...shot, width: 200 } }, "invalid_image"],
+    [{ diagnostic: { wecomFailureCapture: { state: "unavailable", reason: "page_changed" } } }, "page_changed"]
+  ]) {
+    const failed = await runWecomPreviewTask(task, { config, agentDir: "/fixture", spawnChild: childFixture({ ...raw, ...overrides }).spawnChild });
+    assert.equal(failed.previewCode, raw.previewCode);
+    assert.equal(failed.screenshot, undefined);
+    assert.equal(failed.diagnostic.wecomFailureCapture.reason, reason);
+  }
+  const success = childFixture({ ...raw, previewStatus: "ready_before_send", previewCode: "preview_ready" });
+  const ready = await runWecomPreviewTask(task, { config, agentDir: "/fixture", spawnChild: success.spawnChild });
+  assert.equal(ready.screenshot, undefined);
 });
 test("custom remark and multiline description travel only on stdin",async()=>{
   const remarkName="本地客户😀",description="渠道A\n联调备注";

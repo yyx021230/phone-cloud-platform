@@ -5,9 +5,38 @@ ABSENT = '__WECOM_PID_ABSENT_V1__'
 
 
 def pid_command(package):
-    if package not in (MAIN, TEST): raise ValueError('invalid_reader_package')
-    return ('pidof ' + package + '; code=$?; if [ "$code" -eq 1 ]; then echo ' + ABSENT
-            + '; elif [ "$code" -ne 0 ]; then echo __WECOM_PID_ERROR_V1__; fi')
+    if package not in (MAIN, TEST):
+        raise ValueError('invalid_reader_package')
+    # On some devices pidof returns a thread ID as well as the process ID.
+    # Validate each thread's leader and UID before returning process IDs.
+    return r'''ids=$(pidof PACKAGE); code=$?
+fail() { echo __WECOM_PID_ERROR_V1__; exit 0; }
+if [ "$code" -eq 1 ] && [ -z "$ids" ]; then
+    echo ABSENCE_MARKER; exit 0
+fi
+[ "$code" -eq 0 ] || fail
+set -f
+set -- $ids
+[ "$#" -gt 0 ] && [ "$#" -le 64 ] || fail
+identity() {
+    awk '
+        /^Tgid:/ { group = $2 }
+        /^Uid:/ && $2 == $3 && $2 == $4 && $2 == $5 { uid = $2 }
+        END {
+            if (group !~ /^[1-9][0-9]*$/ || uid !~ /^[0-9]+$/) exit 1
+            print group, uid
+        }
+    ' "/proc/$1/status" 2>/dev/null
+}
+for id in $ids; do
+    case "$id" in ''|0*|*[!0-9]*) fail;; esac
+    entry=$(identity "$id") || fail
+    leader=${entry%% *}
+    [ "$(identity "$leader")" = "$entry" ] || fail
+    name=$(tr '\000' '\n' < "/proc/$leader/cmdline" | head -n 1)
+    [ "$name" = PACKAGE ] || fail
+    printf '%s\n' "$leader"
+done'''.replace('PACKAGE', package).replace('ABSENCE_MARKER', ABSENT)
 
 
 def parse_pids(raw):
@@ -17,7 +46,7 @@ def parse_pids(raw):
     if text == ABSENT: return []
     if not re.fullmatch(r'[1-9]\d*(?:\s+[1-9]\d*)*', text):
         raise ValueError('invalid_pid_proof')
-    return text.split()
+    return list(dict.fromkeys(text.split()))
 
 
 def cleanup_reader(*, serial, ports, owned_pid, owned_start, reader_started,

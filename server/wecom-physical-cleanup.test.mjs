@@ -206,7 +206,7 @@ test("picked legacy task without archived business still retains a maintenance f
 test("terminal missing host evidence is maintenance, not an endlessly automatic stage",async()=>{
   const f=fixture(); assert.equal(publicWecomCleanupState(f.lock).phase,"awaiting_host");
   f.task.status=f.job.status="failed"; f.service.noteTerminal(f.task,f.job);
-  assert.deepEqual(publicWecomCleanupState(f.lock),{phase:"maintenance",label:"企微清理待确认 · 需单机维护",reason:"host_evidence_missing"});
+  assert.deepEqual(publicWecomCleanupState(f.lock),{phase:"maintenance",label:"企微设备异常 · 需单机核查",reason:"host_evidence_missing"});
   const g=fixture(); await g.call("host",{binding:g.binding,bootstrap:g.bootstrap,hosts:g.hosts});
   g.task.status=g.job.status="failed"; g.service.noteTerminal(g.task,g.job);
   assert.equal(publicWecomCleanupState(g.lock).reason,"host_close_unconfirmed");

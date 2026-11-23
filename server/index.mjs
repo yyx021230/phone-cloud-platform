@@ -1,9 +1,11 @@
+import {confirmedWecomAck} from './wecom-ack-proof.mjs';
 import { WECOM_CLEANUP_KIND, WECOM_CLEANUP_LOCK, isWecomCleanupPending, pendingWecomCleanup } from "./wecom-physical-cleanup.mjs";
 import {pendingWecomContext} from './wecom-pending-context.mjs';
 import {PREINPUT_RECOVERY} from './wecom-preinput-recovery.mjs';
-import {persistWecomRecovery} from './wecom-recovery-postgres.mjs';
+import {persistWecomRecovery,wecomCleanupRequiresReadback} from './wecom-recovery-postgres.mjs';
 import { publicWecomCleanupState } from "./wecom-physical-cleanup.mjs";
 import { createWecomCleanupService } from "./wecom-cleanup-service.mjs";
+import { createWecomReaderReadiness } from "./wecom-reader-readiness.mjs";
 import { createLookupReaderCapabilities } from './lookup-reader-capabilities.mjs';
 import {confirmedLookupStop} from "./lookup-stop-proof.mjs";
 import { sendInventorySyncResponse } from "./inventory-sync-response.mjs";
@@ -246,7 +248,7 @@ for (const agent of state.windowsAgents) {
 const structuredRepos = STORAGE_BACKEND === "postgres" && STRUCTURED_WRITES
   ? createPostgresRepositories({ getPool: getPostgresPool, stringify: stringifyPostgresJson })
   : null;
-if (structuredRepos) applyStructuredOverlay(state, await structuredRepos.loadOverlay());
+if (structuredRepos) applyStructuredOverlay(state, await structuredRepos.loadOverlay(state.windowsTasks, WINDOWS_TASK_TTL_MS));
 // Normalize legacy records once, before HTTP/control handlers can observe state.
 // Runtime maintenance only trims retention/payloads; it never deep-copies history.
 await normalizeLoadedTaskHistory([state.windowsTasks, state.xhsQrTasks, state.automationJobs], {
@@ -429,8 +431,16 @@ if (releaseOrphanedScreenLocksAfterRestart()) {
 
 const wecomSubmissionGate = createPreviewSubmissionGate();
 const pendingWecomCommits = new Set();
+const wecomReader = createWecomReaderReadiness({
+  jobs: () => state.automationJobs,
+  findDevice: deviceId => repos.devices.findById(deviceId),
+  canObserve: device => isDeviceListed(device) && isAdbOnline(device)
+    && !deviceOccupancyForViewer(device, null, { readOnly: true })
+    && !state.windowsTasks.some(task => task.deviceId === device.deviceId && ["running", "stalled"].includes(task.status))
+});
 wecomCleanup = createWecomCleanupService({ state,
-  persist: bundle => structuredRepos ? persistencePolicy.persist(() => bundle.deviceLock?.physicalCleanup?.recovery
+  onBusinessRelease: releaseRuntimeDeviceLock,
+  persist: bundle => structuredRepos ? persistencePolicy.persist(() => wecomCleanupRequiresReadback(bundle)
     ? persistWecomRecovery({bundle,repos:structuredRepos,getPool:getPostgresPool}) : structuredRepos.persistTaskMutation(bundle)) : saveState(bundle),
   conflict: (lock, verification) => {
     const device = repos.devices.findById(lock.deviceId);
@@ -475,7 +485,23 @@ async function routeApi(req, res, url) {
     if(action!=='recovery-lease'&&req.method==='POST')return json(res,200,await wecomCleanup.recoveryHandle(agentId,recoveryAgent[2],action,await readJson(req)));
     return json(res,405,{error:'method_not_allowed'});
   }
-  const physicalCleanupRoute = url.pathname.match(/^\/api\/v1\/windows-agents\/([^/]+)\/wecom-cleanup\/([^/]+)\/(host|host-closed|verify|proof|lease|challenge)$/);
+  const wecomReaderRoute = url.pathname.match(/^\/api\/v1\/windows-agents\/([^/]+)\/wecom-reader-readiness$/);
+  if (wecomReaderRoute && ["GET", "POST"].includes(req.method)) {
+    const agentId = decodeURIComponent(wecomReaderRoute[1]);
+    const ctx = requireWindowsAgent(req, agentId);
+    requireWindowsScope(ctx, req.method === "GET" ? "tasks:read" : "tasks:write");
+    if (req.method === "GET") return json(res, 200, { probe: wecomReader.candidate(agentId) });
+    const ok = wecomReader.report(agentId, await readJson(req));
+    return json(res, ok ? 200 : 409, ok ? { ok } : { error: "wecom_reader_observation_stale" });
+  }
+  const wecomExitCandidates = url.pathname.match(/^\/api\/v1\/windows-agents\/([^/]+)\/wecom-worker-exits$/);
+  if (req.method === "GET" && wecomExitCandidates) {
+    const agentId = decodeURIComponent(wecomExitCandidates[1]);
+    const ctx = requireWindowsAgent(req, agentId);
+    requireWindowsScope(ctx, "tasks:read");
+    return json(res, 200, { candidates: wecomCleanup.exitCandidates(agentId) });
+  }
+  const physicalCleanupRoute = url.pathname.match(/^\/api\/v1\/windows-agents\/([^/]+)\/wecom-cleanup\/([^/]+)\/(host|host-closed|verify|proof|lease|challenge|recover-exit)$/);
   if (physicalCleanupRoute) {
     const agentId = decodeURIComponent(physicalCleanupRoute[1]);
     const ctx = requireWindowsAgent(req, agentId);
@@ -495,6 +521,7 @@ async function routeApi(req, res, url) {
     if (onlyOnline !== null && !["true", "false"].includes(onlyOnline)) return json(res, 400, { error: "invalid_online_only" });
     const counts = new Map();
     for (const device of state.devices) counts.set(String(device.deviceName || ""), (counts.get(String(device.deviceName || "")) || 0) + 1);
+    const readerFaults = wecomReader.faults();
     const rows = state.devices.map(device => {
       const adbOnline = isAdbOnline(device);
       const agent = state.windowsAgents.find(a => a.agentId === device.adb?.agentId);
@@ -502,19 +529,22 @@ async function routeApi(req, res, url) {
       const occupancy = deviceOccupancyForViewer(device, ctx, { readOnly: true }) || (runningTask ? { kind: runningTask.type, label: "设备任务执行中" } : null);
       return publicWecomDevice(device, { online: adbOnline || isDeviceAgentOnline(device), adbOnline,
         agentOnline: Boolean(agent && isWindowsAgentOnline(agent)), listed: isDeviceListed(device), occupancy,
-        mappingCount: counts.get(String(device.deviceName || "")) });
+        mappingCount: counts.get(String(device.deviceName || "")), readerReason: wecomReader.reason(device, readerFaults) });
     }).filter(row => onlyOnline !== "true" || row.online);
     const active = state.automationJobs.filter(j => j.kind === WECOM_PREVIEW_KIND && isActiveAutomationStatus(j.status)).length;
-    return json(res, 200, { devices: rows, total: rows.length, updatedAt: nowIso(), capacity: { limit: 2, active, remaining: Math.max(0, 2 - active) } });
+    return json(res, 200, { devices: rows, total: rows.length, updatedAt: nowIso(), capacity: { limit: 3, active, remaining: Math.max(0, 3 - active) } });
   }
   if (url.pathname === "/api/v1/user/automation/wecom-preview-devices" && req.method === "GET") {
     requireAuth(req, ["admin"]);
     const devices = [];
+    const readerFaults = wecomReader.faults();
     for (const device of state.devices) {
       try {
         const target = previewTarget(device);
+        const readerReason = wecomReader.reason(device, readerFaults);
         devices.push({ deviceId: device.deviceId, ...target, appSlots: previewSlots(device),
-          available: isDeviceListed(device) && isAdbOnline(device) && !activeDeviceLockForTask(device.deviceId) });
+          available: !readerReason && isDeviceListed(device) && isAdbOnline(device) && !activeDeviceLockForTask(device.deviceId),
+          ...(readerReason ? { unavailableReason: readerReason } : {}) });
       } catch { /* Only the eight verified physical devices are exposed. */ }
     }
     return json(res, 200, { devices, modes: ["preview", "send"] });
@@ -560,8 +590,8 @@ async function routeApi(req, res, url) {
           return reply(200, { reused: true, task: publicPreview(prior) });
         }
       }
-      if (state.automationJobs.filter(j => j.kind === WECOM_PREVIEW_KIND && isActiveAutomationStatus(j.status)).length >= 2) {
-        return reply(429, { error: "wecom_preview_capacity_full", limit: 2 });
+      if (state.automationJobs.filter(j => j.kind === WECOM_PREVIEW_KIND && isActiveAutomationStatus(j.status)).length >= 3) {
+        return reply(429, { error: "wecom_preview_capacity_full", limit: 3 });
       }
       const device = repos.devices.findById(input.deviceId);
       if (!device) return reply(404, { error: "device_not_found" });
@@ -572,6 +602,8 @@ async function routeApi(req, res, url) {
       }
       if (!isDeviceListed(device) || !isAdbOnline(device) || !device.adb?.agentId) return reply(409, { error: "device_not_available" });
       if (wecomCleanup.pending(device.deviceId)) return reply(409, { error: "wecom_cleanup_pending" });
+      const readerReason = wecomReader.reason(device);
+      if (readerReason) return reply(409, { error: readerReason });
       if (activeDeviceLockForTask(device.deviceId)) return reply(409, { error: "device_busy" });
       const causalCreation = wecomCleanup.beginBusinessLease();
       try {
@@ -1423,30 +1455,17 @@ async function routeApi(req, res, url) {
     if (!isAdbOnline(device) || !hasWindowsAdbBinding(device)) {
       return json(res, 409, { error: "sms_refresh_unavailable" });
     }
-    const rate = checkUserSmsRefreshRate(ctx.userId, deviceId, input.source);
-    if (!rate.ok) {
+    const refresh = await acceptUserSmsRefresh(ctx, device, input.source);
+    if (!refresh.ok) {
       return json(res, 429, {
         error: "sms_refresh_too_frequent",
-        retryAfterSeconds: Math.max(1, Math.ceil(rate.retryAfterMs / 1000))
+        retryAfterSeconds: Math.max(1, Math.ceil(refresh.retryAfterMs / 1000))
       });
     }
-    const task = findActiveSmsSyncTask(device) || createWindowsAgentTask({
-      agentId: device.adb.agentId,
-      adbSerial: device.adb.serial,
-      deviceId,
-      type: "sms_sync_now",
-      payload: {
-        source: input.source || "user_sms_library_refresh",
-        requestedBy: ctx.userId,
-        requestedAt: nowIso()
-      }
-    });
-    addAudit("user_sms_library_refresh", ctx, { deviceId, taskId: task.taskId, agentId: task.agentId });
-    await saveState();
     return json(res, 202, {
       ok: true,
       cooldownSeconds: Math.ceil(USER_SMS_REFRESH_COOLDOWN_MS / 1000),
-      task: publicWindowsTask(task)
+      task: publicWindowsTask(refresh.task)
     });
   }
 
@@ -2240,7 +2259,11 @@ async function routeApi(req, res, url) {
     agent.wecomRemarkPhoneAt = nowIso();
     agent.wecomRecoveryProtocol=url.searchParams.get('wecomPreinputRecovery')===PREINPUT_RECOVERY?PREINPUT_RECOVERY:'';
     agent.wecomRecoveryAt=nowIso();
-    if (url.searchParams.get("wecomCleanupProtocol") === "1" && url.searchParams.get("wecomCausalProtocol") === "wecom-causal-v1") await wecomCleanup.reconcile(agentId);
+    const releaseOnWorkerExit = url.searchParams.get("wecomWorkerExitProtocol") === "1";
+    if (url.searchParams.get("wecomCleanupProtocol") === "1" && url.searchParams.get("wecomCausalProtocol") === "wecom-causal-v1") {
+      if (releaseOnWorkerExit) void wecomCleanup.reconcile(agentId, { releaseOnWorkerExit }).catch(() => {});
+      else await wecomCleanup.reconcile(agentId);
+    }
     const activeTaskIds = new Set(String(url.searchParams.get("activeTaskIds") || "")
       .split(",")
       .map((value) => decodeURIComponent(value).trim())
@@ -2363,9 +2386,10 @@ async function routeApi(req, res, url) {
       let physicalCleanupLock = null;
       if (task.type === WECOM_PREVIEW_KIND) {
         const job = state.automationJobs.find(j => j.jobId === task.payload?.automationJobId);
-        physicalCleanupLock = wecomCleanup.createObligation(task, job, repos.devices.findById(task.deviceId));
+        physicalCleanupLock = wecomCleanup.createObligation(task, job, repos.devices.findById(task.deviceId), { releaseOnWorkerExit });
         state.deviceLocks.unshift(physicalCleanupLock);
         task.payload.physicalCleanup = structuredClone(physicalCleanupLock.physicalCleanup.binding);
+        if (releaseOnWorkerExit && job.wecomRequireRemarkPhone === true) task.payload.reusePoco = true;
       } else if (task.type === WECOM_CLEANUP_KIND) physicalCleanupLock = wecomCleanup.picked(task);
       const xhsTask = syncXhsTaskFromWindowsTask(task, "running", { action: "Windows 管理器已领取扫码任务" });
       const automationJob = syncAutomationJobFromWindowsTask(task, "running", { action: "Windows 管理器已领取自动化任务" });
@@ -2529,6 +2553,7 @@ async function routeApi(req, res, url) {
       deviceLock,
       deviceLocks: task.type === WECOM_PREVIEW_KIND ? [wecomCleanup.noteTerminal(task, automationJob)].filter(Boolean) : []
     })));
+    if (task.type === WECOM_PREVIEW_KIND) wecomCleanup.retireClosedWorker(task);
     return json(res, 200, { ok: true, task: publicWindowsTask(task) });
   }
 
@@ -4652,6 +4677,10 @@ function expireDeviceLocks() {
       lock.releaseReason = "lock_timeout";
       lock.updatedAt = lock.releasedAt;
       releaseRuntimeDeviceLock(lock);
+      if (lock.lockType === WECOM_PREVIEW_KIND) {
+        const job = state.automationJobs.find(j => j.lockId === lock.lockId && j.jobId === lock.taskId);
+        if (job) wecomCleanup?.retireClosedWorker(repos.windowsTasks.findById(job.windowsTaskId));
+      }
       changed = true;
     }
   }
@@ -4692,8 +4721,8 @@ function publicAdminDeviceLock(lock) {
   };
 }
 
-function createWindowsAgentTask(input = {}) {
-  const task = {
+function buildWindowsAgentTask(input = {}) {
+  return {
     taskId: newId(),
     agentId: String(input.agentId || ""),
     adbSerial: String(input.adbSerial || ""),
@@ -4708,38 +4737,74 @@ function createWindowsAgentTask(input = {}) {
     pickedAt: null,
     completedAt: null
   };
+}
+
+function createWindowsAgentTask(input = {}) {
+  const task = buildWindowsAgentTask(input);
   state.windowsTasks.unshift(task);
   return task;
 }
 
-function checkUserSmsRefreshRate(userId, deviceId, source = "") {
-  if (!Array.isArray(state.smsLibraryRefreshes)) state.smsLibraryRefreshes = [];
-  const policy = smsRefreshRatePolicy(source, {
+async function acceptUserSmsRefresh(ctx, device, source) {
+  const { userId } = ctx;
+  const { deviceId } = device;
+  const { agentId, serial } = device.adb;
+  const { scope, cooldownMs } = smsRefreshRatePolicy(source, {
     manualCooldownMs: USER_SMS_REFRESH_COOLDOWN_MS,
     autoCooldownMs: USER_SMS_AUTO_REFRESH_COOLDOWN_MS
   });
-  const key = `${String(userId || "")}:${String(deviceId || "")}:${policy.scope}`;
-  const now = Date.now();
-  const retentionMs = Math.max(USER_SMS_REFRESH_COOLDOWN_MS, USER_SMS_AUTO_REFRESH_COOLDOWN_MS) * 2;
-  state.smsLibraryRefreshes = state.smsLibraryRefreshes.filter((item) => now - Number(item.at || 0) < retentionMs);
-  const previous = state.smsLibraryRefreshes.find((item) => item.key === key);
-  if (previous && now - Number(previous.at || 0) < policy.cooldownMs) {
-    return { ok: false, retryAfterMs: policy.cooldownMs - (now - Number(previous.at || 0)) };
+  const key = `${userId}:${deviceId}:${scope}`;
+  const at = Date.now();
+  const retention = Math.max(USER_SMS_REFRESH_COOLDOWN_MS, USER_SMS_AUTO_REFRESH_COOLDOWN_MS) * 2;
+  state.smsLibraryRefreshes = state.smsLibraryRefreshes.filter(item => at - Number(item.at) < retention);
+  const previous = state.smsLibraryRefreshes.find(item => item.key === key);
+  if (previous && at - previous.at < cooldownMs) {
+    return { ok: false, retryAfterMs: Number(previous.at) + cooldownMs - at };
   }
-  if (previous) previous.at = now;
-  else state.smsLibraryRefreshes.push({ key, userId: String(userId || ""), deviceId: String(deviceId || ""), scope: policy.scope, at: now });
-  return { ok: true, retryAfterMs: 0 };
+
+  const entry = { key, userId, deviceId, scope, at };
+  const prepare = (storedTask) => {
+    // A legacy snapshot may contain a pending task that predates structured writes.
+    const known = storedTask && state.windowsTasks.find(item => item.taskId === storedTask.taskId);
+    const current = known || storedTask;
+    const databaseTask = reusableSmsTask(current) ? current : null;
+    const task = databaseTask || findActiveSmsSyncTask(agentId, serial) || buildWindowsAgentTask({
+      agentId, adbSerial: serial, deviceId, type: "sms_sync_now",
+      payload: { source: source || "user_sms_library_refresh", requestedBy: userId, requestedAt: nowIso() }
+    });
+    const audit = buildAudit("user_sms_library_refresh", ctx, { deviceId, taskId: task.taskId, agentId: task.agentId });
+    return { ok: true, task, audit };
+  };
+  const publish = ({ task, audit }) => {
+    if (!state.windowsTasks.some(item => item.taskId === task.taskId)) state.windowsTasks.unshift(task);
+    state.smsLibraryRefreshes = state.smsLibraryRefreshes.filter(item => item.key !== key);
+    state.smsLibraryRefreshes.push(entry);
+    recordAudit(audit);
+  };
+  if (structuredRepos) {
+    const result = await structuredRepos.persistSmsRefresh({ entry, cooldownMs, agentId, serial, recoveryMs: WINDOWS_TASK_TTL_MS, prepare });
+    if (result.ok) {
+      publish(result);
+      runtimeSaveScheduler.mark();
+    }
+    return result;
+  }
+  const result = prepare(null);
+  publish(result);
+  await saveState();
+  return result;
 }
 
-function findActiveSmsSyncTask(device) {
-  const agentId = device?.adb?.agentId || "";
-  const adbSerial = device?.adb?.serial || "";
-  return state.windowsTasks.find((task) => (
-    task.type === "sms_sync_now"
-    && task.agentId === agentId
-    && task.adbSerial === adbSerial
-    && ["queued", "running"].includes(task.status)
-  )) || null;
+function reusableSmsTask(task) {
+  if (task?.type !== "sms_sync_now") return false;
+  if (task.status === "queued" || task.status === "running") return true;
+  if (task.status !== "stalled" || task.recoverable === false) return false;
+  const stalledAt = toTime(task.stalledAt || task.updatedAt);
+  return Boolean(stalledAt && Date.now() - stalledAt <= WINDOWS_TASK_TTL_MS);
+}
+
+function findActiveSmsSyncTask(agentId, adbSerial) {
+  return state.windowsTasks.find(task => task.agentId === agentId && task.adbSerial === adbSerial && reusableSmsTask(task));
 }
 
 function queueSmsOrderProbe(order, options = {}) {
@@ -6262,9 +6327,7 @@ function sanitizeTaskResult(input = {}, options = {}) {
     result.sendStatus = input.sendStatus === "unknown" ? "unknown" : "not_attempted";
     result.remarkSaveStatus = ["not_attempted", "unknown", "confirmed", "not_needed"].includes(input.remarkSaveStatus) ? input.remarkSaveStatus : "unknown";
     if (typeof input.remarkPhoneSet === 'boolean') result.remarkPhoneSet = input.remarkPhoneSet;
-    if (input.invitationRequestConfirmed === true && input.invitationRequestProof === 'wecom_system_dialog_v1') {
-      result.invitationRequestConfirmed=true;result.invitationRequestProof='wecom_system_dialog_v1';
-    }
+    Object.assign(result, confirmedWecomAck(input));
     if (input.previewCode === 'wecom_add_friend_too_frequent' && input.addFriendLimitConfirmed === true && input.addFriendLimitProof === 'wecom_system_dialog_v1') {
       result.addFriendLimitConfirmed=true;result.addFriendLimitProof='wecom_system_dialog_v1';
     }
@@ -8490,8 +8553,15 @@ function deviceOccupancyForViewer(device, viewer = null, overrides = {}) {
   return buildDeviceOccupancy({ lock: source, viewer, users: state.users || [], lookupSession, lookupChannel, lookupJobs: state.automationJobs || [] });
 }
 
+function buildAudit(action, ctx, detail) {
+  return { auditId: newId(), action, actor: ctx?.role || "system", detail, createdAt: nowIso() };
+}
+
 function addAudit(action, ctx, detail) {
-  const event = { auditId: newId(), action, actor: ctx?.role || "system", detail, createdAt: nowIso() };
+  return recordAudit(buildAudit(action, ctx, detail));
+}
+
+function recordAudit(event) {
   state.audit.unshift(event);
   state.audit = state.audit.slice(0, MAX_AUDIT_EVENTS);
   return event;
@@ -8791,7 +8861,7 @@ function withStateDefaults(input) {
     smsOrders: input.smsOrders || [],
     smsEvents: input.smsEvents || [],
     smsMessages: input.smsMessages || [],
-    smsLibraryRefreshes: input.smsLibraryRefreshes || [],
+    smsLibraryRefreshes: Array.isArray(input.smsLibraryRefreshes) ? input.smsLibraryRefreshes : [],
     xhsQrTasks: input.xhsQrTasks || [],
     automationJobs: input.automationJobs || [],
     automationSessions: input.automationSessions || [],
@@ -8890,7 +8960,7 @@ async function savePostgresSnapshot(snapshot, cleanupBundle = null) {
     }
     if (cleanupBundle) {
       const cleanupRepos = createPostgresRepositories({ getPool: getPostgresPool, stringify: stringifyPostgresJson });
-      if(cleanupBundle.deviceLock?.physicalCleanup?.recovery)await persistWecomRecovery({bundle:cleanupBundle,repos:cleanupRepos,transactionClient:client});
+      if(wecomCleanupRequiresReadback(cleanupBundle))await persistWecomRecovery({bundle:cleanupBundle,repos:cleanupRepos,transactionClient:client});
       else await cleanupRepos.persistTaskMutation({ ...cleanupBundle, transactionClient: client });
     }
     if (STRUCTURED_TABLE_SYNC) {
@@ -8988,6 +9058,10 @@ async function initPostgresStorage(pool) {
       created_at timestamptz,
       updated_at timestamptz,
       data jsonb not null
+    );
+    create table if not exists phone_cloud_sms_refresh_cooldowns (
+      refresh_key text primary key,
+      last_at_ms bigint not null
     );
     create table if not exists phone_cloud_windows_tasks (
       task_id text primary key,

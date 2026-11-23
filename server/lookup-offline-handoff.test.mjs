@@ -64,3 +64,14 @@ test('handoff preserves the original total deadline rather than expiring a start
  const r=f.store.snapshot().requests.find(r=>r.lookupId===req.lookupId);assert.equal(r.status,'queued');assert.equal(r.deadline,r.executionDeadline);
  assert.equal((f.store.snapshot().roundStops||[]).length,0);assert.equal((await f.service.getAsyncResult(req.lookupId,'a')).status,'queued');
 });
+
+test('reconnected fenced phone waits for active control to close before automatic cleanup',async()=>{
+ const f=fixture();const {req,c}=await business(f);await drop(f,c);await advanceOffline(f);
+ const next=f.store.snapshot().channels.find(x=>x.requestId===req.lookupId);await f.result(next,'续');
+ let controlled=true;f.adapter.screenActive=x=>x.deviceId===c.deviceId&&controlled;
+ f.adapter.stop=async x=>{f.events.push({kind:'cleanup',device:x.deviceId});f.obs.set(x.deviceId,{unknown:true});};
+ f.offline.clear();f.obs.set(c.deviceId,{ready:false});await f.service.tick();
+ assert.equal(f.events.filter(e=>e.kind==='cleanup'&&e.device===c.deviceId).length,0,'automatic reconnect cleanup must not take over active control');
+ assert.equal(f.service.reserved(c.deviceId).phase,'quarantined');
+ controlled=false;await f.service.tick();assert.equal(f.events.filter(e=>e.kind==='cleanup'&&e.device===c.deviceId).length,1);
+});

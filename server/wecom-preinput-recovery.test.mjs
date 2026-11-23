@@ -237,3 +237,41 @@ for(const malformed of [undefined,{}, {protocol:'other',epoch:'old',verification
  assert.equal(f.service.recoveryGet(f.lock.lockId).canRetry,false);
  await assert.rejects(f.service.recoveryStart(f.lock.lockId,{...f.request(),requestId:'retry-invalid',retryOf:old.task.taskId},'operator'),/retry_not_allowed/);
 });
+
+
+function sentCleanupFixture(){
+ const f=configFailureFixture(),d=f.lock.physicalCleanup;
+ f.task.payload.mode=f.job.wecomMode='send';f.task.payload.previewOnly=false;
+ f.job.wecomSendClaimAt=d.originalTerminalAt;
+ for(const row of [f.task,f.job])row.result={previewStatus:'send_attempted',previewCode:'invitation_click_issued_delivery_unknown',
+  sendStatus:'unknown',invitationSent:null,remarkPhoneSet:true,remarkSaveStatus:'confirmed',
+  diagnostic:{wecomExecution:{phase:'cleanup',elapsedMs:128421,cleanupConfirmed:true,
+   events:[{phase:'send_claim'},{phase:'invitation_send'},{phase:'cleanup'}]}}};
+ f.oldVerify.result.errorCode='wecom_cleanup_proof_invalid';
+ d.verification.challenge={protocol:d.verification.causalLease.protocol,epoch:d.verification.causalLease.epoch,
+  verificationLeaseId:d.verification.causalLease.leaseId,challengeId:'original-challenge'};
+ return f;
+}
+test('sent unknown with a registered closed reader can recover only physical ownership, never send or callback',async()=>{
+ const f=sentCleanupFixture(),original=structuredClone([f.task,f.job,f.oldVerify]);
+ const proposal=f.service.recoveryGet(f.lock.lockId);assert.equal(proposal.requiresAgentReload,false);
+ await f.start();f.pick();await f.challenge();
+ assert.equal(f.lock.status,'cleanup_pending');
+ assert.equal((await f.call('recovery-proof',f.proof())).verified,true);
+ assert.equal(f.lock.status,'released');assert.deepEqual([f.task,f.job,f.oldVerify],original);
+ assert.equal(f.job.result.sendStatus,'unknown');assert.equal(f.job.result.invitationSent,null);
+ assert.equal(f.state.windowsTasks.filter(t=>t.type==='wecom_customer_preview').length,1);
+});
+for(const [name,change]of[
+ ['missing claim',f=>delete f.job.wecomSendClaimAt],['future claim',f=>f.job.wecomSendClaimAt='2099-01-01T00:00:00.000Z'],
+ ['unclosed reader',f=>f.lock.physicalCleanup.hostClosedAt=''],['missing bootstrap',f=>delete f.lock.physicalCleanup.causal],
+ ['unconfirmed cleanup',f=>f.task.result.diagnostic.wecomExecution.cleanupConfirmed=false],
+ ['missing send observation',f=>f.job.result.diagnostic.wecomExecution.events=[{phase:'cleanup'}]],
+ ['mismatched mode',f=>f.job.wecomMode='preview'],['live verifier',f=>f.oldVerify.status='running'],
+ ['missing challenge',f=>delete f.lock.physicalCleanup.verification.challenge],['foreign challenge',f=>f.lock.physicalCleanup.verification.challenge.epoch='other'],
+ ['changed binding',f=>f.oldVerify.payload.physicalCleanup={...f.binding,serial:'other'}],
+ ['other failure',f=>f.oldVerify.result.errorCode='unclassified'],['sent true without unknown contract',f=>f.job.result.invitationSent=true]
+])test('sent cleanup recovery denies '+name+' without changing send protection',async()=>{
+ const f=sentCleanupFixture();change(f);const before=structuredClone(f.state);
+ await assert.rejects(f.start(),/wecom_cleanup_recovery/);assert.deepEqual(f.state,before);
+});

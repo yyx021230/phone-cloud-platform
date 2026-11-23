@@ -17,7 +17,7 @@ class SplashWaitTests(unittest.TestCase):
         raw=Path(host.__file__).read_text()
         start=raw.index('        with trace.phase("home_navigation", 60, "home_navigation_timeout"):')
         end=raw.index('        remaining=min(120',start)
-        block=textwrap.dedent(raw[start:end]);clock=[0.];reads=[];last=[BLANK];captures=[]
+        block=textwrap.dedent(raw[start:end]);clock=[0.];reads=[];last=[BLANK];captures=[];overlay_reads=[]
         def snapshot():
             reads.append(1);clock[0]+=1
             last[0]=HOME if home_after is not None and len(reads)>home_after else BLANK
@@ -26,10 +26,15 @@ class SplashWaitTests(unittest.TestCase):
             if activity_change and len(reads)>=activity_change:return(w.PACKAGE,0,w.PACKAGE+'/.OtherActivity')
             return(w.PACKAGE,0,w.PACKAGE+'/.MainActivity')if last[0]is HOME else SPLASH
         def capture(*args):captures.append(1);return True
+        def overlay(_):
+            overlay_reads.append(1)
+            return last[0]
         def no_write(*args):self.fail('no key, click or startup replay permitted')
         env=dict(trace=SimpleNamespace(phase=lambda*a:contextlib.nullcontext()),deadline=210,
             time=SimpleNamespace(monotonic=lambda:clock[0],sleep=lambda s:clock.__setitem__(0,clock[0]+s)),
-            budget=lambda:None,driver=SimpleNamespace(snapshot=snapshot),any_snapshot=lambda p:last[0],poco=object(),
+            budget=lambda:None,driver=SimpleNamespace(snapshot=snapshot,home_snapshot=lambda _check:snapshot()),
+            any_snapshot=overlay,poco=object(),overlay_reads=overlay_reads,scoped_201=number=='201',
+            revalidate_scoped_read=lambda:None,
             authority=SimpleNamespace(observe_page=lambda*a:None,observe_blank_screen=capture),
             w=w,startup=startup,config={'deviceNumber':number,'phoneNumber':'19900000001'},selected_user=0,
             foreground_info=fg,foreground=lambda:w.PACKAGE,SafeStop=host.SafeStop,
@@ -57,6 +62,13 @@ class SplashWaitTests(unittest.TestCase):
             ('25',0,(w.PACKAGE,999,SPLASH[2]),BLANK),('25',0,SPLASH,HOME),
             ('25',0,(w.PACKAGE,0,w.PACKAGE+'/.OtherActivity'),BLANK)]:
             self.assertFalse(startup.is_observed_25_loading(number,user,current,page))
+
+    def test_201_reuses_first_tree_for_overlay_but_keeps_second_home_confirmation(self):
+        run,env,reads,_,_=self.run_navigation(number='201',home_after=0)
+        run()
+        self.assertTrue(env['home'])
+        self.assertEqual(reads,[1,1])
+        self.assertEqual(env['overlay_reads'],[])
 
 
 if __name__=='__main__':unittest.main()

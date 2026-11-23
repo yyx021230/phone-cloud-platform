@@ -8,13 +8,13 @@ import {EventEmitter,once} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {runWecomCleanupVerifyTask,handleWecomCleanupVerification} from './wecom-cleanup-verify.mjs';
 const fixture=JSON.parse(await fs.readFile(new URL('../../verification/wecom-cleanup-v1/fixtures.json',import.meta.url),'utf8'));
-const config={agentId:fixture.binding.agentId,pythonCommand:'python3',serverBaseUrl:'http://127.0.0.1:1',agentToken:'fixture-only-token'};
+const config={agentId:fixture.binding.agentId,pythonCommand:process.env.WECOM_TEST_PYTHON||'python3',serverBaseUrl:'http://127.0.0.1:1',agentToken:'fixture-only-token'};
 const causalLease={protocol:'wecom-causal-v1',epoch:'fixture-epoch',leaseId:'fixture-lease',purpose:'verification'};
 const challenge={protocol:'wecom-causal-v1',epoch:causalLease.epoch,verificationLeaseId:causalLease.leaseId,challengeId:'fixture-challenge'};
 const proof={...structuredClone(fixture.proof),challenge,snapshots:fixture.proof.snapshots.map((s,i)=>({...s,sequence:i+1,elapsedMs:(i+1)*100}))};
 const preliminary=route=>route.includes('/lease?')?{valid:true,remainingMs:120000,causalLease}:route.endsWith('/challenge')?{ok:true,challenge}:null;
 const task={type:'wecom_cleanup_verify',taskId:fixture.verificationPayload.verificationTaskId,agentId:config.agentId,deviceId:fixture.binding.deviceId,adbSerial:fixture.binding.serial,pickedAt:fixture.verificationPickedAt,payload:{...fixture.verificationPayload,causalLease}};
-function child(){const c=new EventEmitter();c.pid=456;for(const k of ['stdin','stdout'])c[k]=new PassThrough();c.kill=()=>false;return c;}
+function child(){const c=new EventEmitter();c.pid=456;for(const k of ['stdin','stdout'])c[k]=new PassThrough();c.kill=()=>false;setImmediate(()=>c.stdout.write('wecom-proof-ready-v1\n'));return c;}
 const flush=()=>new Promise(r=>setImmediate(r));
 
 test('proof stays behind child close and pickedAt comes from the actual claimed task',async()=>{
@@ -74,7 +74,7 @@ for(const mode of ['false','throw'])test(`verify hard kill ${mode} is not child 
 test('real OS pipe returns fixture facts before exit, but HTTP proof waits for exit',{timeout:5000},async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'wecom-verify-real-pipe-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
   await fs.mkdir(path.join(dir,'scripts'));
-  await fs.writeFile(path.join(dir,'scripts/wecom_cleanup_verify.py'),`import sys,json,time\nsys.stdin.readline()\nprint(${JSON.stringify(JSON.stringify({ok:true,proof:proof}))},flush=True)\ntime.sleep(.2)\n`);
+  await fs.writeFile(path.join(dir,'scripts/wecom_cleanup_verify.py'),`import sys,json,time\nprint('wecom-proof-ready-v1',flush=True)\nsys.stdin.readline()\nprint(${JSON.stringify(JSON.stringify({ok:true,proof:proof}))},flush=True)\ntime.sleep(.2)\n`);
   let closed=false,proofPosts=0;
   const result=await runWecomCleanupVerifyTask(task,{config,agentDir:dir,signal:t.signal,spawnChild:(...args)=>{const c=spawn(...args);c.once('close',()=>closed=true);t.after(async()=>{if(!closed){const done=once(c,'close',{signal:AbortSignal.timeout(1000)});c.kill();await done;}});return c;},cleanupRequest:async route=>{
     if(preliminary(route))return preliminary(route);assert.equal(closed,true);proofPosts++;return{ok:true,verified:true};
@@ -84,8 +84,36 @@ test('real OS pipe returns fixture facts before exit, but HTTP proof waits for e
 
 test('real delayed child close is included in3s and proof is never submitted',{timeout:6000},async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'wecom-verify-late-close-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));await fs.mkdir(path.join(dir,'scripts'));
-  await fs.writeFile(path.join(dir,'scripts/wecom_cleanup_verify.py'),`import sys,json,time\nsys.stdin.readline()\nprint(${JSON.stringify(JSON.stringify({ok:true,proof}))},flush=True)\ntime.sleep(3.05)\n`);
+  await fs.writeFile(path.join(dir,'scripts/wecom_cleanup_verify.py'),`import sys,json,time\nprint('wecom-proof-ready-v1',flush=True)\nsys.stdin.readline()\nprint(${JSON.stringify(JSON.stringify({ok:true,proof}))},flush=True)\ntime.sleep(3.05)\n`);
   let closed=false,posts=0;
   await assert.rejects(runWecomCleanupVerifyTask(task,{config,agentDir:dir,signal:t.signal,spawnChild:(...args)=>{const c=spawn(...args);c.once('close',()=>closed=true);t.after(async()=>{if(!closed){const done=once(c,'close',{signal:AbortSignal.timeout(1000)});c.kill();await done;}});return c;},cleanupRequest:async route=>{const r=preliminary(route);if(r)return r;posts++;return{ok:true,verified:true};}}),/proof_invalid/);
   assert.equal(closed,true);assert.equal(posts,0);
+});
+
+
+test('Python warmup precedes the challenge; the original three-second proof and OS-close budget stays intact',{timeout:8000},async t=>{
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'wecom-verify-warmup-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+ await fs.mkdir(path.join(dir,'scripts'));const began=performance.now();let challengedAt;
+ await fs.writeFile(path.join(dir,'scripts/wecom_cleanup_verify.py'),`import sys,time\ntime.sleep(3.1)\nprint('wecom-proof-ready-v1',flush=True)\nsys.stdin.readline()\nprint(${JSON.stringify(JSON.stringify({ok:true,proof}))},flush=True)\n`);
+ const r=await runWecomCleanupVerifyTask(task,{config,agentDir:dir,signal:t.signal,cleanupRequest:async route=>{
+  if(route.endsWith('/challenge')){challengedAt=performance.now();assert.ok(challengedAt-began>=3000);}
+  if(preliminary(route))return preliminary(route);assert.ok(performance.now()-challengedAt<3000);return{ok:true,verified:true};
+ }});assert.equal(r.verified,true);
+});
+
+for(const first of ['unrecognized-ready\n',JSON.stringify({ok:true,proof})+'\n'])test('untrusted startup frame never acquires a challenge: '+first.slice(0,20),async()=>{
+ const c=new EventEmitter();c.pid=456;c.stdin=new PassThrough();c.stdout=new PassThrough();c.kill=()=>false;let challenges=0;
+ const pending=runWecomCleanupVerifyTask(task,{config,agentDir:'/fixture',spawnChild:()=>{setImmediate(()=>{c.stdout.write(first);c.emit('close',1);});return c;},cleanupRequest:async route=>{
+  if(route.endsWith('/challenge'))challenges++;return preliminary(route);
+ }});
+ await assert.rejects(pending,/worker_output_invalid/);assert.equal(challenges,0);
+});
+
+
+test('Windows CRLF readiness may be split between stdout chunks without issuing two challenges',async()=>{
+ const c=new EventEmitter();c.pid=456;c.stdin=new PassThrough();c.stdout=new PassThrough();c.kill=()=>false;let challenges=0;
+ c.stdin.once('data',()=>{c.stdout.write(JSON.stringify({ok:true,proof}));c.emit('close',0);});
+ const r=await runWecomCleanupVerifyTask(task,{config,agentDir:'/fixture',spawnChild:()=>{setImmediate(()=>{c.stdout.write('wecom-proof-ready-v1\r');c.stdout.write('\n');});return c;},cleanupRequest:async route=>{
+  if(route.endsWith('/challenge'))challenges++;return preliminary(route)||{ok:true,verified:true};
+ }});assert.equal(r.verified,true);assert.equal(challenges,1);
 });

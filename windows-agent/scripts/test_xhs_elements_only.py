@@ -273,8 +273,15 @@ class ElementFreshnessTests(unittest.TestCase):
 class ElementCollectionTests(unittest.TestCase):
  def collect(self,first,following=None):
   args=SimpleNamespace(adb='adb',serial='serial',device_name='test',task_id='test',app_slot='app1',device_cache='unused',cancel_file='',days=30,max_scrolls=1,min_scrolls=0,stagnant_rounds=3)
+  class FixedDateTime(dt.datetime):
+   @classmethod
+   def now(cls,tz=None):
+    # Keep the saved October element rows inside the intended test window.
+    fixture_time = cls(2026,10,29,12)
+    return fixture_time.replace(tzinfo=sync.SHANGHAI).astimezone(tz) if tz is not None else fixture_time
   def start(*arguments):arguments[-1].append('collection_slot_requested:app1');return first
   with ExitStack() as stack:
+   stack.enter_context(patch.object(sync.dt,'datetime',FixedDateTime))
    for name in ('release_idle_poco','verify_collection_slot','assert_no_poco','swipe'):stack.enter_context(patch.object(sync,name))
    def prove(a,r,g,e,expected):
     a.verified_account_identity={'serial':a.serial,'app_slot':a.app_slot,'configured_id':expected,'visible_public_id':expected,'sample_count':2};return r

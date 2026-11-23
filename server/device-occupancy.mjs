@@ -9,6 +9,7 @@ function occupancyLabel(lockType, appSlot) {
   if (lockType === "xhs_data_collect") return `${appSlot === "app2" ? "小红书 2" : "小红书 1"} 数据采集`;
   if (lockType === "xhs_publish") return `${appSlot === "app2" ? "小红书 2" : "小红书 1"} 发布`;
   if (lockType === "alipay_name_lookup") return "支付宝查名字";
+  if (lockType === "wecom_customer_preview") return "企微加好友";
   return "设备任务";
 }
 
@@ -30,16 +31,23 @@ export function buildDeviceOccupancy({ lock, viewer = null, users = [], lookupSe
   const appSlot = String(lock.appSlot || "");
   const owner = resolveOwner(String(lock.ownerUserId || ""), viewer, users);
   const isScreenControl = lock.lockType === "screen_control";
+  const cleanup = isWecomCleanupPending(lock) ? publicWecomCleanupState(lock) : null;
+  const activeWecom = Boolean(cleanup && ["awaiting_host", "awaiting_host_close"].includes(cleanup.phase)
+    && lock.physicalCleanup?.binding && !lock.physicalCleanup.originalTerminalAt);
+  const deviceFault = Boolean(cleanup && !activeWecom);
+  const lookup = lookupSession ? buildLookupCardStatus(lookupSession, lookupChannel, lookupJobs) : null;
+  const offlineCleanup = lock.lockType === "alipay_name_lookup" && lock.taskId === lookupSession?.sessionId
+    && lookup?.state === "offline_cleanup";
   return {
-    ...(lookupSession ? {lookup: buildLookupCardStatus(lookupSession, lookupChannel, lookupJobs)} : {}),
-    kind: String(lock.lockType || "task"),
-    label: isWecomCleanupPending(lock) ? publicWecomCleanupState(lock).label : occupancyLabel(lock.lockType, appSlot),
-    ...(isWecomCleanupPending(lock) ? { cleanup: publicWecomCleanupState(lock) } : {}),
-    ownerLabel: owner.label,
-    ownerVisible: owner.visible,
+    ...(lookup ? {lookup} : {}),
+    kind: activeWecom ? "wecom_customer_preview" : String(lock.lockType || "task"),
+    label: activeWecom ? "企微加好友" : cleanup?.label || (offlineCleanup ? lookup.label : occupancyLabel(lock.lockType, appSlot)),
+    ...(cleanup && !activeWecom ? { cleanup, ...(deviceFault ? { deviceFault: true } : {}) } : {}),
+    ownerLabel: deviceFault ? "" : owner.label,
+    ownerVisible: !deviceFault && owner.visible,
     startedAt: String(lock.createdAt || ""),
     appSlot,
-    taskId: isScreenControl ? "" : String(lock.taskId || ""),
+    taskId: isScreenControl || deviceFault ? "" : String(lock.taskId || ""),
     sessionId: isScreenControl ? String(lock.taskId || "") : ""
   };
 }
@@ -49,6 +57,14 @@ export function buildDeviceOccupancy({ lock, viewer = null, users = [], lookupSe
 export function buildLookupCardStatus(session, channel = null, jobs = []) {
   const value = (state, label, hint, needsHuman = false) => ({state, label, hint, needsHuman});
   const sameChannel = channel?.sessionId === session.sessionId ? channel : null;
+  // This is a persisted offline fence, not a physical cleanup ACK. Keep the
+  // reservation while reporting the scheduler's non-dispatching state.
+  if (sameChannel?.phase === 'quarantined' && sameChannel.deviceId === session.deviceId
+    && typeof sameChannel.generation === 'string' && sameChannel.generation
+    && sameChannel.generation === session.managedLookupGeneration
+    && (Number.isFinite(sameChannel.offlineHandoffAt) || Number.isFinite(sameChannel.roundStopDetachedAt))) {
+    return value('offline_cleanup', '离线隔离 · 待清理', '已退出查名调度名额；保留旧执行记录，设备恢复后确认清理再使用');
+  }
   if (session.status === 'stopping' || sameChannel?.phase === 'stopping' || sameChannel?.roundStopPreparationId) {
     return value('stopping', '查名释放中', '正在等待手机确认停止，占用确认后释放');
   }

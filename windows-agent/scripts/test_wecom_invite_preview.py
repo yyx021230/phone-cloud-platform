@@ -124,6 +124,58 @@ class PreviewFlowTests(unittest.TestCase):
             self.assertEqual(run(device)['status'], 'ready_before_send')
             self.assertEqual(device.calls.count('search'), 1)
 
+    def test_verified_home_return_reopens_only_one_acknowledged_search(self):
+        progress = frame(text('查找中', name=w.PACKAGE + ':id/krw'))
+
+        class ReturningHome(Device):
+            def __init__(self, searches, prove_home=True, new_window=False):
+                super().__init__()
+                self.searches = iter(searches)
+                self.observed = iter(())
+                self.last = HOME
+                self.prove_home = prove_home
+                self.new_window = new_window
+
+            def home_activity_proof(self, screen):
+                if not self.prove_home or screen is not HOME:
+                    return None
+                return 'new_home_window' if self.new_window and self.index == 5 else 'original_home_window'
+
+            def snapshot(self):
+                if self.index == 5:
+                    self.last = next(self.observed, self.last)
+                    return self.last
+                return super().snapshot()
+
+            def apply(self, action, expected, phone, check_budget):
+                if action == 'open_menu' and self.index == 5:
+                    self.index = 0
+                super().apply(action, expected, phone, check_budget)
+                if action == 'search':
+                    self.observed = iter(next(self.searches))
+
+        once = ReturningHome(([progress, HOME, HOME], [PROFILE]))
+        result = run(once)
+        self.assertEqual(result['status'], 'ready_before_send')
+        self.assertEqual(once.calls, ACTIONS[:5] + ACTIONS)
+        self.assertEqual(result['events'].count({'step': 'search_reopened_from_verified_home'}), 1)
+
+        twice = ReturningHome(([progress, HOME, HOME], [progress, HOME, HOME]))
+        self.assertEqual(run(twice)['code'], 'wecom_search_repeated_home_return')
+        self.assertEqual(twice.calls, ACTIONS[:5] * 2)
+
+        restarted = ReturningHome(([progress, HOME, HOME],), new_window=True)
+        self.assertEqual(run(restarted)['code'], 'wecom_search_home_window_changed')
+        self.assertEqual(restarted.calls, ACTIONS[:5])
+
+        for observed, proven in (([HOME, HOME, PROFILE], True),
+                                 ([progress, HOME, PROFILE], True),
+                                 ([progress, HOME, HOME, PROFILE], False)):
+            with self.subTest(proven=proven, observed=observed):
+                device = ReturningHome((observed,), prove_home=proven)
+                self.assertEqual(run(device)['status'], 'ready_before_send')
+                self.assertEqual(device.calls, ACTIONS)
+
     def test_returned_search_requires_exact_current_customer_and_unchanged_frames(self):
         progress = frame(w.Node('android.widget.TextView', text='查找中', name='com.tencent.wework:id/krm'))
         other = frame(w.Node('android.widget.EditText', text=OTHER), '网络查找手机/邮箱：' + OTHER)

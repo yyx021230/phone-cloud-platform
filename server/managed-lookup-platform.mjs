@@ -25,6 +25,25 @@ export function createManagedLookupAdapter(api){
     try{await api.persist({...bundle,transactionClient:tx.client});}
     catch(cause){throw Object.assign(new Error('managed_lookup_persistence_failed',{cause}),{code:'managed_lookup_persistence_failed'});}
   }
+  function interruptedCleanup(c){
+    const session=state.automationSessions.find(s=>s.sessionId===c.sessionId&&s.deviceId===c.deviceId);
+    if(!c.generation||!c.clientId||session?.status!=='stopping'||!session.pendingJobId
+      ||session.source!=='managed-api'||session.clientId!==c.clientId||session.managedLookupGeneration!==c.generation)return null;
+    const job=state.automationJobs.find(j=>j.jobId===session.pendingJobId);
+    const task=state.windowsTasks.find(t=>t.taskId===job?.windowsTaskId);
+    const device=state.devices.find(d=>d.deviceId===c.deviceId);
+    // Replacing an interrupted STOP is a cleanup retry, never a stop proof
+    // or permission to replay its business. Bind the acknowledged old stop
+    // completely; missing/mixed records stay unknown and retain the lock.
+    if(job?.kind!=='alipay_name_stop'||job.status!=='stalled'||job.source!=='managed-api'||job.clientId!==c.clientId
+      ||job.sessionId!==c.sessionId||job.deviceId!==c.deviceId||task?.type!=='alipay_name_stop'||task.status!=='stalled'
+      ||task.deviceId!==c.deviceId||!task.agentId||task.agentId!==device?.adb?.agentId
+      ||!Number.isFinite(Date.parse(task.delivery?.ackedAt||''))
+      ||typeof task.delivery?.lookupRuntimeId!=='string'||!task.delivery.lookupRuntimeId
+      ||task.payload?.automationJobId!==job.jobId||task.payload?.automationSessionId!==c.sessionId
+      ||task.payload?.managedLookup?.generation!==c.generation)return null;
+    return {jobId:job.jobId,taskId:task.taskId};
+  }
   return {
     readerCapacityGroup(id){const agentId=state.devices.find(d=>d.deviceId===id)?.adb?.agentId;return agentId?`agent:${agentId}`:'';},
     aiEvidence(c,r){
@@ -134,6 +153,7 @@ export function createManagedLookupAdapter(api){
       session.status=startup?'starting':'querying';session.pendingJobId=job.jobId;session.updatedAt=new Date().toISOString();if(startup){session.startupHumanVerification.status='queued';}else{const result=api.result(session,job,{status:'queued',stage:'平台自动分配手机，等待查询'});r.queryId=c.queryId=result.resultId;}
       const task=track(()=>api.queueTask(device,job));holdManagedLookupDispatch(task,tx);mark();await persist(tx,{automationSession:session,automationJob:job,windowsTask:task});
     },
+    interruptedCleanup,
     observe(c){
       const s=state.automationSessions.find(s=>s.sessionId===c.sessionId);if(!s)return {unknown:true};
       const result=s.results.find(r=>r.resultId===c.queryId);
@@ -141,6 +161,8 @@ export function createManagedLookupAdapter(api){
       // query. A stop/connection change must not hide its completed name.
       const completed=result&&['succeeded','not_found'].includes(result.status)?{result}:{};
       const job=state.automationJobs.find(j=>j.jobId===s.pendingJobId);
+      const interrupted=interruptedCleanup(c);
+      if(interrupted)return {...completed,stopUnconfirmed:true,stopJobId:interrupted.jobId,ready:false};
       if(s.pendingJobId){const task=state.windowsTasks.find(t=>t.taskId===job?.windowsTaskId);if(!task||['stalled','expired'].includes(task.status)||!api.online(state.devices.find(d=>d.deviceId===c.deviceId)))return {...completed,unknown:true};return {...completed,busy:true,switching:s.status==='switching'};}
       if(s.status==='stopping'&&s.lookupStopFailure)return {...completed,stopUnconfirmed:true,stopJobId:s.lookupStopFailure.jobId,ready:false};
       const accountOffline=lookupAccountOfflineEvidence(latestAccountWork(state.automationJobs,c.sessionId),s);
@@ -171,7 +193,7 @@ export function createManagedLookupAdapter(api){
     async fenceCleanupWait(c,tx,reason){
       if(!['lookup_processing_timeout','lookup_cancelled','lookup_round_stopped','lookup_recovery_exhausted','lookup_manual_wait_expired','lookup_ai_result_cleanup','lookup_ai_probe_cleanup'].includes(reason))throw managedLookupError('managed_cleanup_reason_invalid',409);
       const session=state.automationSessions.find(s=>s.sessionId===c.sessionId&&s.deviceId===c.deviceId);
-      if(session?.status!=='stopping'||!session.lookupStopFailure)throw managedLookupError('managed_cleanup_failure_missing',409);
+      if(session?.status!=='stopping'||(!session.lookupStopFailure&&!interruptedCleanup(c)))throw managedLookupError('managed_cleanup_failure_missing',409);
       return this.quarantineRoundStop(c,tx,reason);
     },
     async quarantineRoundStop(c,tx,cleanupReason=''){

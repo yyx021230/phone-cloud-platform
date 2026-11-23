@@ -225,6 +225,33 @@ export function createPostgresRepositories({ getPool, stringify = JSON.stringify
   };
 
   return {
+    async persistSmsRefresh({ entry, cooldownMs, agentId, serial, recoveryMs, prepare }) {
+      return inTransaction(async (client) => {
+        // Manual and automatic requests have separate cooldowns but share one device task.
+        await client.query("select pg_advisory_xact_lock(hashtext($1), hashtext($2))", [agentId, serial]);
+        const accepted = await client.query(
+          `insert into phone_cloud_sms_refresh_cooldowns (refresh_key, last_at_ms) values ($1, $2)
+           on conflict (refresh_key) do update set last_at_ms = excluded.last_at_ms
+           where phone_cloud_sms_refresh_cooldowns.last_at_ms <= $3`,
+          [entry.key, entry.at, entry.at - cooldownMs]
+        );
+        if (!accepted.rowCount) {
+          const previous = await client.query("select last_at_ms from phone_cloud_sms_refresh_cooldowns where refresh_key = $1", [entry.key]);
+          return { ok: false, retryAfterMs: Number(previous.rows[0].last_at_ms) + cooldownMs - entry.at };
+        }
+        const active = await client.query(
+          `select data from phone_cloud_windows_tasks where agent_id = $1 and adb_serial = $2
+           and data->>'type' = 'sms_sync_now'
+           and (status in ('queued', 'running') or (status = 'stalled' and updated_at >= $3 and data->>'recoverable' is distinct from 'false'))
+           order by created_at desc limit 1`, [agentId, serial, new Date(entry.at - recoveryMs)]
+        );
+        const result = prepare(active.rows[0]?.data);
+        if (result.task.taskId !== active.rows[0]?.data.taskId) await upsertWindowsTask(client, result.task);
+        await insertAudit(client, result.audit);
+        return result;
+      });
+    },
+
     async persistAuthMutation({ user = null, sessions = [], audit = null } = {}) {
       return inTransaction(async (client) => {
         if (user) await upsertUser(client, user);
@@ -380,7 +407,7 @@ export function createPostgresRepositories({ getPool, stringify = JSON.stringify
       return result.rows[0] || null;
     },
 
-    async loadOverlay() {
+    async loadOverlay(snapshotTasks = [], smsRecoveryMs = 300_000) {
       const pool = await getPool();
       // Bound startup query memory; returned rows and merge precedence stay unchanged.
       const users = await loadDataRows(pool, "phone_cloud_users", "updated_at", 5_000);
@@ -388,6 +415,32 @@ export function createPostgresRepositories({ getPool, stringify = JSON.stringify
       const devices = await loadDataRows(pool, "phone_cloud_devices", "updated_at", 5_000);
       const smsMessages = await loadDataRows(pool, "phone_cloud_sms_messages", "message_at", 50_000);
       let windowsTasks = await loadDataRows(pool, "phone_cloud_windows_tasks", "updated_at", 5_000);
+      // A committed refresh can still be pending when newer history fills the recent window.
+      const pendingSms = await pool.query(`select data from phone_cloud_windows_tasks
+        where data->>'type' = 'sms_sync_now' and (status in ('queued', 'running')
+        or (status = 'stalled' and updated_at >= $1 and data->>'recoverable' is distinct from 'false'))`, [new Date(Date.now() - smsRecoveryMs)]);
+      // An older checkpoint may still list a task whose terminal row has also aged out.
+      const checkpointSmsIds = new Set(snapshotTasks.filter(task => task?.taskId && task.type === "sms_sync_now"
+        && ["queued", "running", "stalled"].includes(task.status)).map(task => task.taskId));
+      const currentSms = await loadReferencedRows(pool, "phone_cloud_windows_tasks", "task_id", checkpointSmsIds);
+      // Maintenance may have terminalized a pending row in a later checkpoint.
+      const recoveredSms = new Map(pendingSms.rows.map(({data}) => [data.taskId, data]));
+      for (const task of currentSms) recoveredSms.set(task.taskId, task);
+      for (const task of snapshotTasks) {
+        const stored = recoveredSms.get(task?.taskId);
+        if (stored && ["queued", "running", "stalled"].includes(stored.status) && task.type === "sms_sync_now"
+            && (Date.parse(task.updatedAt) > Date.parse(stored.updatedAt)
+              || (task.updatedAt === stored.updatedAt && !["queued", "running"].includes(task.status)))) {
+          recoveredSms.set(task.taskId, task);
+        }
+      }
+      // Keep the normal delivery order. Only append tasks absent from recent history.
+      windowsTasks = windowsTasks.map(task => {
+        const recovered = recoveredSms.get(task.taskId);
+        recoveredSms.delete(task.taskId);
+        return recovered || task;
+      });
+      for (const task of recoveredSms.values()) windowsTasks.push(task);
       const xhsTasks = await loadDataRows(pool, "phone_cloud_xhs_tasks", "updated_at", 5_000);
       let automationJobs = await loadDataRows(pool, "phone_cloud_automation_jobs", "updated_at", 5_000);
       const automationSessions = await loadDataRows(pool, "phone_cloud_automation_sessions", "updated_at", 1_000);

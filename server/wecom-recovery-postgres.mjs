@@ -1,7 +1,12 @@
-// Recovery-only durable confirmation. Existing upserts may skip older UTC
+// Durable confirmation for WeCom recovery and worker-exit writes. Upserts may skip older UTC
 // revisions without throwing; an ACK is not evidence until all rows match.
 import {isDeepStrictEqual as equal} from 'node:util';
 const json=v=>JSON.parse(JSON.stringify(v));
+export function wecomCleanupRequiresReadback(bundle) {
+  const lock = bundle.deviceLock;
+  return Boolean(lock?.physicalCleanup?.recovery || lock?.physicalCleanup?.releaseOnWorkerExit
+    || lock?.releaseReason === "wecom_worker_exited");
+}
 export async function persistWecomRecovery({bundle,repos,getPool,transactionClient=null}){
  const operation=async client=>{
   await repos.persistTaskMutation({...bundle,transactionClient:client});

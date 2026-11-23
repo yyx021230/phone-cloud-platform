@@ -55,10 +55,13 @@ def adb_process(adb_path, serial, *args, timeout=12):
         )
         if not result.returncode:
             return result
-        missing = f"device '{serial}' not found" in result.stderr.decode("utf-8","replace")
-        # These reads can survive a transient USB transport loss (155).
-        # Keep binary output intact; never replay inputs, writes or timeouts.
-        if read_only and missing and attempt < 2:
+        error = result.stderr.decode("utf-8", "replace").strip()
+        missing = f"device '{serial}' not found" in error
+        power_read_closed = (args == ("shell", "dumpsys", "power")
+                             and result.returncode == 1 and error == "error: closed")
+        # Retain the existing read-only transport retry budget. A closed power
+        # read (157) carries no input or write that could be replayed.
+        if read_only and (missing or power_read_closed) and attempt < 2:
             time.sleep(attempt+1)
             continue
         return result
@@ -169,6 +172,9 @@ def login_element_evidence(root, current, events):
     if welcome_kind and not {"我的草稿", "最新笔记", "作品分析"} & texts:
         assert_requested_foreground(current, events)
         return welcome_kind
+    if phone_only_half_welcome_controls(root, current):
+        assert_requested_foreground(current, events)
+        return "phone_only_half_welcome_controls"
     offline_copy = ("你的小红书账号已在其他设备登录，如非本人操作，请尽快在「设置-账号与安全-登录设备管理」中移除未知设备。" in texts
                     or any(re.fullmatch(r"你的小红书账号[^\r\n]{1,100}于\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"
                                         r"在其他设备[^\r\n]{1,100}登录。该账号的在线设备数量已达上限，本设备将自动退出登录", text) for text in texts))
@@ -264,6 +270,38 @@ def native_welcome_login_controls(root, current):
     return None
 
 
+def phone_only_half_welcome_controls(root, current):
+    """Observed native half welcome form; title/activity alone prove nothing."""
+    if (root.get("native-window-reader") != "1"
+            or not re.search(r"mCurrentFocus=Window\{[^\n}]*\bu\d+\s+com\.xingin\.xhs/"
+                             r"com\.xingin\.login\.halfwelcome\.HalfWelcomeActivity(?:[}\s]|$)", current)):
+        return False
+    nodes = live_nodes(root)
+    if not nodes or any(n.get("package") != XHS_PACKAGE for n in nodes):
+        return False
+    titles = ("帮助", "登录后，体验更多功能", "手机号登录", "其他登录方式",
+              "我已阅读并同意《用户协议》《隐私政策》《未成年人个人信息保护规则》", "账号丢失了？", "找回账号")
+    words = {n.get(k, "").strip() for n in nodes for k in ("text", "content-desc") if n.get(k, "").strip()}
+    if words != set(titles):
+        return False
+    groups = [[n for n in nodes if n.get("text") == title
+               and n.get("class") == "android.widget.TextView"
+               and n.get("enabled") == "true"] for title in titles]
+    if any(len(g) != 1 for g in groups):
+        return False
+    help_, title, phone, other, agreement, lost, recover = [g[0] for g in groups]
+    parents = {child: parent for parent in root.iter() for child in parent}
+    button = parents.get(phone)
+    if (button not in nodes or button.get("class") != "android.view.ViewGroup"
+            or button.get("clickable") != "true" or parents.get(lost) is not parents.get(recover)
+            or any(n.get("clickable") != "true" for n in (help_, other, recover))
+            or any(n.get("clickable") != "false" for n in (title, phone, agreement, lost))):
+        return False
+    boxes = [bounds(n) for n in (help_, title, phone, other, agreement, lost, recover)]
+    return (all(boxes) and boxes[0][3] < boxes[1][1] < boxes[2][1] < boxes[3][1]
+            < boxes[4][1] < boxes[5][1] and boxes[5][1] == boxes[6][1])
+
+
 def confirm_logged_out(adb_path, serial, root, guard, events):
     """Two fresh native trees plus the requested foreground user are required."""
     guard()
@@ -295,6 +333,9 @@ def confirm_logged_out(adb_path, serial, root, guard, events):
     if first is None:
         raise ElementListReadError("login state lacks native element evidence")
     def signature(tree):
+        if first == "phone_only_half_welcome_controls":
+            return sorted(tuple(n.get(k, "") for k in ("class", "text", "content-desc", "clickable", "enabled", "checked"))
+                          for n in live_nodes(tree) if n.get("package") == XHS_PACKAGE)
         if first in {"phone_only_welcome_controls", "carrier_quick_welcome_controls"}:
             roles = {"welcomeContainer", "mainLoginLayout", "mPhoneLoginView", "mPhoneLoginTextView",
                      "privacyCheckContainer", "privacyCheck", "loginProtocol", "quickLoginBtn", "mTextTv", "otherLoginWays"}
@@ -307,7 +348,7 @@ def confirm_logged_out(adb_path, serial, root, guard, events):
     first_signature = signature(root)
     time.sleep(.5)
     guard()
-    if first == "phone_only_profile_login_controls":
+    if first in {"phone_only_profile_login_controls", "phone_only_half_welcome_controls"}:
         from xhs_native_window import same_foreground
         first_native = native_window_capture(adb_path, serial, current, guard, list(events))
         if (not same_foreground(current, focus(adb_path, serial))
@@ -813,9 +854,72 @@ def select_miui_clone(adb_path, serial, root, current, slot, guard, events):
     return True
 
 
+def close_startup_clone_usb(adb_path, serial, root, current, slot, guard, events):
+    """Back once from the observed USB overlay over the pending clone chooser.
+
+    This proves no login state. The normal fresh chooser selection and profile
+    gate must still establish the requested app user after this overlay closes.
+    """
+    if (slot != "app2" or "xhs_cold_started" not in events
+            or {e for e in events if e.startswith("collection_slot_requested:")} != {"collection_slot_requested:app2"}
+            or {e for e in events if e.startswith("clone_user_requested:")} != {"clone_user_requested:999"}):
+        return False
+    package = "com.android.systemui"
+    window_pattern = r"mCurrentFocus=Window\{[^\n}]*\bu0\s+com\.android\.systemui(?:[}\s]|$)"
+    if not re.search(window_pattern, current):
+        return False
+    def state():
+        guard()
+        dump = current_window_dump(adb(adb_path, serial, "shell", "dumpsys", "window", timeout=8))
+        return (re.findall(r"mCurrentFocus=Window\{[^\n}]+\}", dump),
+                re.findall(r"(?m)^\s*mFocusedApp=(?:ActivityRecord|AppWindowToken)\{[^\n]+", dump))
+    before = state()
+    chooser = r"\bu0\s+com\.android\.intentresolver/(?:com\.android\.intentresolver)?\.ChooserActivityLauncher(?:[}\s]|$)"
+    if (len(before[0]) != 1 or not re.search(window_pattern, before[0][0])
+            or before[0] != re.findall(r"mCurrentFocus=Window\{[^\n}]+\}", current)
+            or len(before[1]) != 1 or not re.search(chooser, before[1][0])):
+        return False
+    marker = "startup_clone_usb_back"
+    if marker in events:
+        raise ElementListReadError("clone startup USB overlay recurred after Back")
+    roles = (("usb_select_title_tv", "USB 用于", "TextView"),
+             ("usb_select_list_view", "", "ListView"),
+             ("title", "仅充电", "TextView"),
+             ("title", "传输文件 / Android Auto", "TextView"),
+             ("title", "传输照片", "TextView"))
+    def known_usb(tree):
+        nodes = live_nodes(tree)
+        return bool(nodes) and all(n.get("package") == package for n in nodes) and all(
+            len([n for n in nodes if n.get("resource-id") == package+":id/"+rid
+                 and " ".join(n.get("text", "").split()) == text
+                 and n.get("class") == "android.widget."+kind
+                 and n.get("enabled") == "true"]) == 1 for rid, text, kind in roles)
+    if not known_usb(root):
+        return False
+    guard()
+    fresh = capture(adb_path, serial)
+    if not known_usb(fresh) or state() != before:
+        raise ElementListReadError("clone startup USB overlay changed before Back")
+    guard()
+    events.append(marker)
+    adb(adb_path, serial, "shell", "input", "keyevent", "4", timeout=7)
+    for _ in range(8):
+        time.sleep(.4); guard()
+        after = focus(adb_path, serial)
+        if re.search(r"mCurrentFocus=Window\{[^\n}]*" + chooser, after):
+            return True
+        if re.search(r"mCurrentFocus=Window\{[^\n}]*\bu999\s+com\.xingin\.xhs/", after):
+            assert_requested_foreground(after, events)
+            return True
+        windows = re.findall(r"mCurrentFocus=Window\{[^\n}]+\}", after)
+        if windows and windows != before[0]:
+            raise ElementListReadError("clone startup USB Back opened an unexpected foreground")
+    raise ElementListReadError("clone startup USB overlay did not close after Back")
+
+
 def select_oppo_clone(adb_path, serial, root, current, slot, guard, events):
     package = "com.android.intentresolver"
-    if not re.search(r"\bcom\.android\.intentresolver/com\.android\.intentresolver\.ChooserActivityLauncher(?:[}\s]|$)", current):
+    if not re.search(r"\bcom\.android\.intentresolver/(?:com\.android\.intentresolver)?\.ChooserActivityLauncher(?:[}\s]|$)", current):
         return False
     remember = [n for n in live_nodes(root) if n.get("package") == package
                 and n.get("resource-id") == package + ":id/button_always_multiapp"
@@ -1076,6 +1180,20 @@ def close_startup_control_center(adb_path, serial, root, current, slot, guard, e
 
 def wake_for_startup(adb_path, serial, slot, guard, events):
     """One wake command; an owner already awake and unlocked needs no replay."""
+    if slot == "app1" and "setup_wake_for_sensor_check_completed" in events:
+        guard()
+        power = adb(adb_path, serial, "shell", "dumpsys", "power", timeout=8)
+        window = current_window_dump(adb(adb_path, serial, "shell", "dumpsys", "window", timeout=8))
+        delegate = window.partition("KeyguardServiceDelegate")[2].partition("KeyguardStateMonitor")[0]
+        focus_windows = re.findall(r"(?m)^\s*mCurrentFocus=(Window\{[^\n}]+\})\s*$", window)
+        if (re.findall(r"(?m)^\s*mWakefulness=(\w+)\s*$", power) == ["Awake"]
+                and default_display_state(window) == ("true", "true", "true")
+                and re.findall(r"(?m)^\s*mTopFocusedDisplayId=(\d+)\s*$", window) == ["0"]
+                and len(focus_windows) == 1 and re.search(r"\bu0 NotificationShade(?:[}\s]|$)", focus_windows[0])
+                and all(re.findall(r"(?m)^\s*" + key + r"=(true|false)\s*$", delegate) == [value]
+                        for key, value in (("showing", "true"), ("secure", "false"), ("occluded", "false")))):
+            events.append("setup_wake_reused_for_owner_startup")
+            return
     try:
         adb(adb_path, serial, "shell", "input", "keyevent", "224", timeout=7)
     except subprocess.TimeoutExpired:
@@ -1107,7 +1225,114 @@ def wake_for_startup(adb_path, serial, slot, guard, events):
         events.append("startup_wake_completed_after_timeout")
 
 
-def start_xhs(adb_path, serial, slot, guard, events):
+OWNER_INDEX_ACTIVITY = (
+    r"com\.xingin\.xhs/(?:com\.xingin\.xhs)?\.index\.v2\.IndexActivityV2"
+)
+MIUI_LAUNCHER_ACTIVITY = (
+    r"com\.miui\.home/(?:com\.miui\.home)?\.launcher\.Launcher"
+)
+
+
+def unlocked_physical_display(window):
+    delegate = window.partition("KeyguardServiceDelegate")[2].partition("KeyguardStateMonitor")[0]
+    return (default_display_state(window) == ("true", "true", "true")
+            and re.findall(r"(?m)^\s*mTopFocusedDisplayId=(\d+)\s*$", window) == ["0"]
+            and all(re.findall(r"(?m)^\s*" + field + r"=(true|false)\s*$", delegate) == ["false"]
+                    for field in ("showing", "secure", "occluded", "inputRestricted")))
+
+
+def prove_owner_home(adb_path, serial, guard, events, *, expected_task, error, event):
+    """Require two current owner-home focus reads in a single Android task."""
+    from xhs_native_window import same_foreground
+
+    index = r"\bu0 " + OWNER_INDEX_ACTIVITY + r"(?:[}\s]|$)"
+    original_owner = expected_task
+    previous_focus = None
+    for attempt in range(4):
+        if attempt:
+            time.sleep(.5)
+        guard()
+        window = current_window_dump(adb(adb_path, serial, "shell", "dumpsys", "window", timeout=8))
+        if not unlocked_physical_display(window):
+            raise ElementListReadError(error)
+        owners = re.findall(r"(?m)^\s*mFocusedApp=ActivityRecord\{[^\n]+", window)
+        task = re.search(r"\bt(\d+)(?=[}\s]|$)", owners[0]) if len(owners) == 1 else None
+        if not task or not re.search(index, owners[0]):
+            raise ElementListReadError(error)
+        if original_owner is None:
+            original_owner = task[1]
+        if task[1] != original_owner:
+            raise ElementListReadError(error)
+        windows = re.findall(r"(?m)^\s*mCurrentFocus=(Window\{[^\n}]+\}|null)\s*$", window)
+        active = [value for value in windows if value != "null"]
+        if not active and windows:
+            previous_focus = None
+            continue
+        if (len(active) != 1 or not re.search(index, active[0])
+                or (expected_task is not None
+                    and re.findall(r"\brootTaskId=(\d+)\b", active[0]) != [expected_task])):
+            raise ElementListReadError(error)
+        current = "mCurrentFocus=" + active[0]
+        assert_requested_foreground(current, events)
+        if previous_focus and same_foreground(previous_focus, current):
+            events.append(event)
+            return
+        previous_focus = current
+    raise ElementListReadError(error)
+
+
+def wait_for_timed_out_home(adb_path, serial, guard, events):
+    """Check the effect of a timed-out owner launch without relaunching it."""
+    prove_owner_home(adb_path, serial, guard, events, expected_task=None,
+                     error="Xiaohongshu startup reported timeout; requested home foreground unproven",
+                     event="startup_owner_home_verified_after_launch_timeout")
+
+
+def miui_launcher_over_owner_home(window):
+    if not unlocked_physical_display(window):
+        return None
+    focus_lines = re.findall(r"(?m)^\s*(mCurrentFocus=[^\r\n]+)", window)
+    owners = re.findall(r"(?m)^\s*(mFocusedApp=[^\r\n]+)", window)
+    if (len(focus_lines) != 1 or len(owners) != 1
+            or not re.fullmatch(r"mCurrentFocus=Window\{[^{}]*\bu0 " + MIUI_LAUNCHER_ACTIVITY + r"\}", focus_lines[0])
+            or not re.fullmatch(r"mFocusedApp=ActivityRecord\{[^{}]*\bu0 " + MIUI_LAUNCHER_ACTIVITY + r" t\d+\}", owners[0])):
+        return None
+    owner_tasks = set(re.findall(
+        r"(?m)^\s*Window #\d+ Window\{[^{}\r\n]*\brootTaskId=(\d+) u0 "
+        + OWNER_INDEX_ACTIVITY + r"\}:\s*$", window))
+    if len(owner_tasks) == 1:
+        return focus_lines[0], owners[0], next(iter(owner_tasks))
+    return None
+
+
+def resume_141_owner_home(adb_path, serial, activity, current, launch, deadline, guard, events):
+    """Bring back the just-launched owner task only from the observed MIUI desktop."""
+    marker = "startup_miui_launcher_owner_resume_attempted"
+    if (marker in events or time.monotonic() >= deadline
+            or not re.fullmatch(r"mCurrentFocus=Window\{[^{}]*\bu0 " + MIUI_LAUNCHER_ACTIVITY + r"\}", current)
+            or not re.fullmatch(OWNER_INDEX_ACTIVITY, activity)
+            or re.findall(r"(?m)^Status:[ \t]*(\S+)[ \t]*\r?$", launch) != ["ok"]
+            or re.findall(r"(?m)^LaunchState:[ \t]*(\S+)[ \t]*\r?$", launch) != ["COLD"]
+            or len(re.findall(r"(?m)^Activity:[ \t]*" + OWNER_INDEX_ACTIVITY + r"[ \t]*\r?$", launch)) != 1):
+        return False
+    snapshots = []
+    for _ in range(2):
+        guard()
+        window = current_window_dump(adb(adb_path, serial, "shell", "dumpsys", "window", timeout=8))
+        snapshots.append(miui_launcher_over_owner_home(window))
+    before, after = snapshots
+    if not before or before != after or before[0] != current or time.monotonic() >= deadline:
+        return False
+    guard()
+    events.append(marker)
+    adb(adb_path, serial, "shell", "am", "start", "-W", "--user", "0", "-n", activity, timeout=20)
+    prove_owner_home(adb_path, serial, guard, events, expected_task=before[2],
+                     error="Xiaohongshu owner home not proven after returning from MIUI launcher",
+                     event="startup_miui_launcher_owner_resume_verified")
+    return True
+
+
+def start_xhs(adb_path, serial, slot, guard, events, *, allow_141_resume=False):
     """Cold-start the app and choose only the caller's explicit clone slot."""
     guard()
     marker = "collection_slot_requested:" + slot
@@ -1131,7 +1356,14 @@ def start_xhs(adb_path, serial, slot, guard, events):
     adb(adb_path, serial, "shell", "am", "force-stop", *user_args, XHS_PACKAGE, timeout=8)
     events.append("xhs_cold_started")
     guard()
-    adb(adb_path, serial, "shell", "am", "start", "-W", *user_args, "-n", activity, timeout=20)
+    launch_result = adb(adb_path, serial, "shell", "am", "start", "-W", *user_args, "-n", activity, timeout=20)
+    launch_deadline = time.monotonic() + 18
+    # Android's Activity Manager can print a failure status with shell exit 0.
+    if (slot == "app1" and re.findall(r"(?m)^Status:[ \t]*([^\r\n]+)\r?$", launch_result) == ["timeout"]
+            and re.search(r"(?m)^Activity:[ \t]*com\.xingin\.xhs/(?:com\.xingin\.xhs)?"
+                          r"\.index\.v2\.IndexActivityV2\r?$", launch_result)):
+        events.append("startup_activity_manager_reported_timeout")
+        wait_for_timed_out_home(adb_path, serial, guard, events)
     if clone_user and "clone_user_requested:" + clone_user not in events:
         events.append("clone_user_requested:" + clone_user)
     time.sleep(0.7)
@@ -1145,6 +1377,13 @@ def start_xhs(adb_path, serial, slot, guard, events):
             raise
     for _ in range(5):
         current = focus(adb_path, serial)
+        if (allow_141_resume and slot == "app1" and resume_141_owner_home(
+                adb_path, serial, activity, current, launch_result, launch_deadline, guard, events)):
+            root = navigation_capture(adb_path, serial, guard, events)
+            continue
+        if close_startup_clone_usb(adb_path, serial, root, current, slot, guard, events):
+            root = navigation_capture(adb_path, serial, guard, events)
+            continue
         if close_startup_control_center(adb_path, serial, root, current, slot, guard, events):
             root = navigation_capture(adb_path, serial, guard, events)
             continue
@@ -3752,9 +3991,282 @@ def requested_account_id(device, slot):
     return str(accounts[0]["xhsId"])
 
 
+def minor_mode_reminder_roles(root):
+    """Recognize the observed reminder; never enable or alter minor mode."""
+    nodes = live_nodes(root)
+    if not nodes or any(n.get("package") != XHS_PACKAGE for n in nodes):
+        return False
+    roles = (("android.widget.TextView", "text", "未成年人模式", False),
+             ("android.view.ViewGroup", "content-desc", "进入未成年模式", True))
+    boxes = []
+    for kind, attribute, value, clickable in roles:
+        matches = [n for n in nodes if n.get("class") == kind and n.get(attribute) == value
+                   and n.get("enabled") == "true" and n.get("visible-to-user") != "false"
+                   and (not clickable or n.get("clickable") == "true")]
+        if len(matches) != 1 or not bounds(matches[0]):
+            return False
+        boxes.append(bounds(matches[0]))
+    body = [n for n in nodes if n.get("class") == "android.widget.TextView"
+            and n.get("text") == '开启未成年模式，首页将推荐更多教育、知识类优质内容，同时自动过滤不适宜笔记，守护健康上网环境。未成年人模式下，部分功能将受到限制。' and n.get("enabled") == "true"]
+    if len(body) != 1 or not (boxes[0][3] < bounds(body[0])[1] < bounds(body[0])[3] < boxes[1][1]):
+        return False
+    footers = [n for n in root.iter("node") if n.get("package") == XHS_PACKAGE
+               and n.get("class") == "android.view.ViewGroup" and n.get("content-desc") == "不再提醒"
+               and n.get("clickable") == "true" and n.get("enabled") == "true"]
+    labels = [n for n in root.iter("node") if n.get("package") == XHS_PACKAGE
+              and n.get("class") == "android.widget.TextView" and n.get("text") == "不再提醒"
+              and n.get("enabled") == "true"]
+    if len(footers) != 1 or len(labels) != 1:
+        return False
+    footer, label_box = bounds(footers[0]), bounds(labels[0])
+    # This exact exported footer may have zero area; it is never an input target.
+    if footer == label_box == (0, 0, 0, 0):
+        return boxes[0][3] < boxes[1][1] < boxes[1][3]
+    return (footers[0] in nodes and labels[0] in nodes and footer[0] < footer[2]
+            and boxes[0][3] < boxes[1][1] < boxes[1][3] <= footer[1] < footer[3])
+
+
+def recover_minor_mode_reminder(args, root, current, guard, events):
+    """One Back on a fresh proven reminder, then restart the profile gate."""
+    slots = {e.split(":", 1)[1] for e in events if e.startswith("collection_slot_requested:")}
+    users = {e.split(":", 1)[1] for e in events if e.startswith("clone_user_requested:")}
+    if slots != {args.app_slot}:
+        return None
+    if args.app_slot == "app1" and not (users - {"0"}):
+        user = "0"
+    elif args.app_slot == "app2" and users == {"999"}:
+        user = "999"
+    else:
+        return None
+    panel = (r"mCurrentFocus=Window\{[^\n}]*\bu" + user
+             + r" com\.xingin\.xhs/com\.xingin\.commercial\.beehive\.rnpanel\.RnPanelActivity(?:[}\s]|$)")
+    windows = re.findall(r"mCurrentFocus=Window\{[^\n}]+\}", current)
+    if len(windows) != 1 or not re.search(panel, windows[0]) or not minor_mode_reminder_roles(root):
+        return None
+    assert_requested_foreground(current, events)
+    marker = "minor_mode_reminder_back_once"
+    if marker in events:
+        raise ElementListReadError("minor-mode reminder recurred after Back")
+    from xhs_native_window import same_foreground
+    previous = None
+    for _ in range(2):
+        guard()
+        fresh = native_window_capture(args.adb, args.serial, current, guard, list(events))
+        after = focus(args.adb, args.serial)
+        if not same_foreground(current, after) or not minor_mode_reminder_roles(fresh):
+            raise ElementListReadError("minor-mode reminder changed before Back")
+        signature = sorted(tuple(n.get(k, "") for k in
+                                 ("class", "text", "content-desc", "bounds", "clickable", "enabled"))
+                           for n in live_nodes(fresh))
+        if previous is not None and signature != previous:
+            raise ElementListReadError("minor-mode reminder native reads disagree")
+        previous = signature
+    guard()
+    if not same_foreground(current, focus(args.adb, args.serial)):
+        raise ElementListReadError("minor-mode reminder foreground changed before Back")
+    events.append(marker)
+    receipt_unknown = False
+    try:
+        adb(args.adb, args.serial, "shell", "input", "keyevent", "4", timeout=7)
+    except subprocess.TimeoutExpired:
+        receipt_unknown = True
+        events.append("minor_mode_reminder_back_receipt_unknown")
+    index = (r"mCurrentFocus=Window\{[^\n}]*\bu" + user
+             + r" com\.xingin\.xhs/(?:com\.xingin\.xhs)?\.index\.v2\.IndexActivityV2(?:[}\s]|$)")
+    for _ in range(4):
+        guard()
+        time.sleep(.5)
+        resumed = focus(args.adb, args.serial)
+        if re.search(index, resumed):
+            assert_requested_foreground(resumed, events)
+            returned = navigation_capture(args.adb, args.serial, guard, events)
+            if not same_foreground(resumed, focus(args.adb, args.serial)):
+                raise ElementListReadError("minor-mode reminder returned profile changed")
+            events.append("minor_mode_reminder_closed_same_slot")
+            if receipt_unknown:
+                events.append("minor_mode_reminder_back_effect_observed")
+            return returned
+        active = re.findall(r"mCurrentFocus=Window\{[^\n}]+\}", resumed)
+        if active and (len(active) != 1 or not re.search(panel, active[0])):
+            raise ElementListReadError("minor-mode reminder Back opened unexpected foreground")
+    raise ElementListReadError("minor-mode reminder did not close after one Back")
+
+
+
+def profile_update_or_honor_dialog(root, package):
+    """Exact observed OEM roles; no permission, install or account action."""
+    nodes = live_nodes(root)
+    if not nodes or any(n.get("package") != package for n in nodes):
+        return False
+    def exact(rid, text, cls):
+        matches = [n for n in nodes if n.get("resource-id") == rid and n.get("text") == text
+                   and n.get("class") == "android.widget." + cls and n.get("enabled") == "true"
+                   and n.get("visible-to-user") != "false" and bounds(n)]
+        return matches[0] if len(matches) == 1 else None
+    if package == "com.oplus.ota":
+        title = exact(package+":id/alertTitle", "发现系统新版本", "TextView")
+        download = exact("android:id/text1", "下载并安装", "TextView")
+        short = exact("android:id/text1", "稍后", "TextView")
+        later = exact("android:id/text1", "稍后安装", "TextView")
+        message = exact("android:id/message", "优化了系统稳定性，带来更好的使用体验。", "TextView")
+        details = exact("android:id/text1", "查看详情", "TextView")
+        combined = exact("android:id/message", "优化了系统稳定性，带来更好的使用体验。 查看详情", "TextView")
+        return bool(title is not None and download is not None and
+                    ((short is not None and later is None and message is not None and details is not None and combined is None)
+                     or (later is not None and short is None and combined is not None and message is None and details is None)))
+    if package == "com.hihonor.android.pushagent":
+        title = exact(package+":id/tvTitle", "是否允许“小红书”发送通知？", "TextView")
+        message = exact("android:id/message", "通知可能包括锁屏、铃声等。可前往“设置”中更改。", "TextView")
+        deny = exact("android:id/button2", "禁止", "Button")
+        allow = exact("android:id/button1", "允许", "Button")
+        parents = {child: parent for parent in root.iter() for child in parent}
+        return bool(title is not None and message is not None and deny is not None and allow is not None
+                    and deny.get("clickable") == allow.get("clickable") == "true"
+                    and parents.get(deny) is not None and parents.get(deny) is parents.get(allow))
+    return False
+
+
+def oppo_update_later_bounds(root):
+    """Resolve the defer label inside its unique OTA list row."""
+    package = "com.oplus.ota"
+    if not profile_update_or_honor_dialog(root, package):
+        return None
+    parents = {child: parent for parent in root.iter() for child in parent}
+    labels = [node for node in live_nodes(root)
+              if node.get("resource-id") == "android:id/text1"]
+    later = [node for node in labels if node.get("text") in ("稍后", "稍后安装")]
+    if len(later) != 1:
+        return None
+    target = later[0]
+    row = target
+    dialog_list = parents.get(row)
+    while dialog_list is not None and dialog_list.get("resource-id") != package + ":id/select_dialog_listview":
+        row, dialog_list = dialog_list, parents.get(dialog_list)
+    if (dialog_list is None or dialog_list.get("class") != "android.widget.ListView"
+            or dialog_list.get("enabled") != "true" or row.get("enabled") != "true"
+            or row.get("class") != "android.widget.LinearLayout"
+            or [node for node in row.iter() if node in labels] != [target]):
+        return None
+    target_box, row_box, list_box = bounds(target), bounds(row), bounds(dialog_list)
+    if not target_box or not row_box or not list_box:
+        return None
+    x1, y1, x2, y2 = target_box
+    for outer in (row_box, list_box):
+        if not (outer[0] <= x1 < x2 <= outer[2] and outer[1] <= y1 < y2 <= outer[3]):
+            return None
+    for label in labels:
+        if label is target:
+            continue
+        box = bounds(label)
+        if not box or (x1 < box[2] and box[0] < x2 and y1 < box[3] and box[1] < y2):
+            return None
+    return target.get("text"), target_box
+
+
+def oppo_auto_download_decline_bounds(root):
+    """Identify the disable-side button of the observed WLAN opt-in."""
+    package = "com.oplus.ota"
+    nodes = live_nodes(root)
+    if not nodes or any(node.get("package") != package for node in nodes):
+        return None
+
+    def exact(resource_id, title, kind):
+        matches = [node for node in nodes if node.get("resource-id") == resource_id]
+        if len(matches) != 1:
+            return None
+        node = matches[0]
+        if (node.get("text") == title and node.get("class") == "android.widget." + kind
+                and node.get("enabled") == "true" and node.get("visible-to-user") != "false"
+                and bounds(node)):
+            return node
+        return None
+
+    title = exact(package + ":id/alertTitle", "推荐开启 WLAN 自动下载功能，及时获取系统更新", "TextView")
+    decline = exact("android:id/button2", "暂不开启", "Button")
+    enable = exact("android:id/button1", "立即开启", "Button")
+    if (title is None or decline is None or enable is None
+            or decline.get("clickable") != "true" or enable.get("clickable") != "true"):
+        return None
+    panels = [node for node in nodes if node.get("resource-id") == package + ":id/buttonPanel"]
+    if len(panels) != 1 or [node for node in panels[0].iter()
+                            if node.get("class") == "android.widget.Button"] != [decline, enable]:
+        return None
+    left, top, right, bottom = bounds(decline)
+    other = bounds(enable)
+    panel = bounds(panels[0])
+    if (not panel or not (panel[0] <= left < right <= other[0] < other[2] <= panel[2]
+                          and panel[1] <= top < bottom <= panel[3]
+                          and panel[1] <= other[1] < other[3] <= panel[3]
+                          and max(top, other[1]) < min(bottom, other[3]))):
+        return None
+    return left, top, right, bottom
+
+
+def resume_honor_after_notification(args, current, guard, events):
+    """One explicit owner-app entry after the observed notification Back to launcher."""
+    marker = "profile_honor_notification_resume_once"
+    launcher = r"\bu0 com\.hihonor\.android\.launcher/(?:com\.hihonor\.android\.launcher)?\.unihome\.UniHomeLauncher(?:[}\s]|$)"
+    if (args.app_slot != "app1" or "profile_honor_notification_back" not in events
+            or "xhs_cold_started" not in events or marker in events
+            or any(e.startswith("collection_scan_as_of:") for e in events)
+            or not re.search(launcher, current)):
+        return None
+    def prove_launcher():
+        guard()
+        dump = current_window_dump(adb(args.adb, args.serial, "shell", "dumpsys", "window", timeout=8))
+        focused = [line.strip() for line in dump.splitlines() if "mCurrentFocus=" in line and "mCurrentFocus=null" not in line]
+        owners = [line.strip() for line in dump.splitlines() if "mFocusedApp=" in line and "mFocusedApp=null" not in line]
+        delegate = dump.partition("KeyguardServiceDelegate")[2].partition("KeyguardStateMonitor")[0]
+        return (focused == [current] and len(owners) == 1 and re.search(launcher, owners[0])
+                and default_display_state(dump) == ("true", "true", "true")
+                and all(re.findall(r"(?m)^\s*"+key+r"=(true|false)\s*$", delegate) == ["false"]
+                        for key in ("showing", "secure", "occluded", "inputRestricted")))
+    if not prove_launcher() or not prove_launcher():
+        raise ElementListReadError("Honor notification return launcher is unproven")
+    guard()
+    resolved = adb(args.adb,args.serial,"shell","cmd","package","resolve-activity","--brief","--user","0",XHS_PACKAGE,timeout=8)
+    component = xhs_launch_activity(resolved, events)
+    if not prove_launcher():
+        raise ElementListReadError("Honor notification launcher changed before owner entry")
+    guard()
+    events.append(marker)
+    try:
+        adb(args.adb,args.serial,"shell","am","start","-W","--user","0","-n",component,timeout=20)
+    except subprocess.TimeoutExpired:
+        pass  # Receipt unknown; only inspect this same launch, never repeat it.
+    selected = False
+    index = r"\bu0 com\.xingin\.xhs/(?:com\.xingin\.xhs)?\.index\.v2\.IndexActivityV2(?:[}\s]|$)"
+    for _ in range(8):
+        time.sleep(.5);guard()
+        active = focus(args.adb,args.serial)
+        if re.search(index, active):
+            assert_requested_foreground(active, events)
+            return navigation_capture(args.adb,args.serial,guard,events)
+        chooser = r"\bu0 com\.hihonor\.android\.internal\.app/com\.hihonor\.android\.internal\.app\.HwChooserActivity(?:[}\s]|$)"
+        if re.search(chooser,active) and not selected:
+            root = navigation_capture(args.adb,args.serial,guard,events)
+            if focus(args.adb,args.serial) != active:
+                raise ElementListReadError("Honor notification owner chooser changed")
+            if not select_honor_owner(args.adb,args.serial,root,active,"app1",guard,events):
+                raise ElementListReadError("Honor notification owner chooser unproven")
+            selected = True
+            continue
+        if active and active != current:
+            raise ElementListReadError("Honor notification owner reentry opened an unexpected foreground")
+    raise ElementListReadError("Honor notification owner entry remained pending")
+
+
 def recover_profile_system_dialog(args, current, guard, events):
-    """Dismiss an observed owner-profile USB or notification dialog once."""
-    if args.app_slot != "app1" or "collection_slot_requested:app1" not in events:
+    """Dismiss an exact same-slot system overlay once; reprove profile afterwards."""
+    slots = {e.split(":", 1)[1] for e in events if e.startswith("collection_slot_requested:")}
+    users = {e.split(":", 1)[1] for e in events if e.startswith("clone_user_requested:")}
+    if slots != {args.app_slot}:
+        return None
+    if args.app_slot == "app1" and not (users - {"0"}):
+        owner_user = "0"
+    elif args.app_slot == "app2" and users == {"999"}:
+        owner_user = "999"
+    else:
         return None
     specs = {
         "com.android.systemui": (
@@ -3781,15 +4293,23 @@ def recover_profile_system_dialog(args, current, guard, events):
              ("com.vivo.pushservice:id/vbutton_title", "允许", "TextView"),
              ("com.vivo.pushservice:id/vbutton_title", "取消", "TextView"))),
     }
+    specs.update({"com.oplus.ota": ("profile_oppo_update_back", ()),
+                  "com.hihonor.android.pushagent": ("profile_honor_notification_back", ())})
     windows = re.findall(r"mCurrentFocus=Window\{[^\n}]+\}", current)
     if len(windows) != 1:
         return None
-    packages = [p for p in specs if re.search(r"\bu0 " + re.escape(p) + r"(?:[}\s]|$)", windows[0])]
+    packages = [p for p in specs if re.search(r"\bu0 " + re.escape(p) + r"(?:[/}\s]|$)", windows[0])]
     if len(packages) != 1:
         return None
     package = packages[0]
     event, roles = specs[package]
-    index = r"\bu0 com\.xingin\.xhs/(?:com\.xingin\.xhs)?\.index\.v2\.IndexActivityV2(?:[}\s]|$)"
+    new_oem = package in {"com.oplus.ota", "com.hihonor.android.pushagent"}
+    if new_oem and (args.app_slot != "app1" or owner_user != "0"):
+        return None
+    honor_activity = r"com\.hihonor\.android\.pushagent/(?:com\.hihonor\.android\.pushagent)?\.activity\.NotificationDialogForOverMagic6Activity"
+    if package == "com.hihonor.android.pushagent" and not re.search(r"\bu0 " + honor_activity + r"(?:[}\s]|$)", windows[0]):
+        return None
+    index = r"\bu" + owner_user + r" com\.xingin\.xhs/(?:com\.xingin\.xhs)?\.index\.v2\.IndexActivityV2(?:[}\s]|$)"
 
     def state():
         guard()
@@ -3799,13 +4319,30 @@ def recover_profile_system_dialog(args, current, guard, events):
         return focused, owners
 
     before = state()
-    if before[0] != windows or len(before[1]) != 1 or not re.search(index, before[1][0]):
+    if before[0] != windows or len(before[1]) != 1:
+        return None
+    owner_index = bool(re.search(index, before[1][0]))
+    # Honor's separate user-0 Activity owns focus itself. Its exact XHS title,
+    # two fresh role trees and this task's explicit cold start prove which
+    # permission prompt is being dismissed; account proof is still obtained
+    # only after returning to the requested user-0 XHS index.
+    honor_owner = (package == "com.hihonor.android.pushagent" and "xhs_cold_started" in events
+                   and re.search(r"\bu0 " + honor_activity + r"(?:[}\s]|$)", before[1][0]))
+    if not owner_index and not honor_owner:
         return None
     if event in events:
         raise ElementListReadError("profile system dialog recurred after Back")
+    tree_before_back = None
+
     def dialog_nodes():
+        nonlocal tree_before_back
         guard()
-        nodes = live_nodes(capture(args.adb, args.serial))
+        tree = capture(args.adb, args.serial)
+        if package == "com.oplus.ota":
+            tree_before_back = tree
+        nodes = live_nodes(tree)
+        if new_oem:
+            return nodes if profile_update_or_honor_dialog(tree, package) else []
         if not nodes or any(n.get("package") != package for n in nodes):
             return []
         for rid, text, kind in roles:
@@ -3817,14 +4354,53 @@ def recover_profile_system_dialog(args, current, guard, events):
                 return []
         return nodes
 
-    if not dialog_nodes():
+    def decline_auto_download(expected_state):
+        marker = "profile_oppo_auto_download_decline_once"
+        if marker in events:
+            raise ElementListReadError("OPPO WLAN prompt recurred")
+        focused, owners = expected_state
+        if (len(focused) != 1 or owners != before[1]
+                or not re.fullmatch(r"mCurrentFocus=Window\{[^\n}]+\bu0 com\.oplus\.ota\}", focused[0])):
+            raise ElementListReadError("OPPO WLAN prompt owner unproven")
+        matched = None
+        for _ in range(2):
+            if state() != expected_state:
+                raise ElementListReadError("OPPO WLAN prompt foreground changed")
+            guard()
+            tree = capture(args.adb, args.serial)
+            target = oppo_auto_download_decline_bounds(tree)
+            if target is None or (matched is not None and matched != target) or state() != expected_state:
+                raise ElementListReadError("OPPO WLAN decline element unproven")
+            matched = target
+        guard()
+        x1, y1, x2, y2 = matched
+        events.append(marker)
+        try:
+            adb(args.adb, args.serial, "shell", "input", "tap",
+                str((x1 + x2) // 2), str((y1 + y2) // 2), timeout=7)
+        except subprocess.TimeoutExpired:
+            events.append("profile_oppo_auto_download_decline_receipt_unknown")
+        returned = returned_profile(allowed_wait=focused)
+        if returned is not None:
+            events.append("profile_oppo_auto_download_decline_same_slot")
+            return returned
+        raise ElementListReadError("OPPO WLAN decline did not return to the requested app")
+
+    observed = dialog_nodes()
+    direct_decline = (package == "com.oplus.ota" and tree_before_back is not None
+                      and oppo_auto_download_decline_bounds(tree_before_back) is not None)
+    if not observed and not direct_decline:
         return None
+    if new_oem and not direct_decline:
+        signature = lambda values: [tuple(sorted(n.attrib.items())) for n in values]
+        if state() != before:
+            raise ElementListReadError("profile system dialog changed during confirmation")
+        fresh = dialog_nodes()
+        if not fresh or signature(fresh) != signature(observed):
+            raise ElementListReadError("profile system dialog role pair changed")
     if state() != before:
         raise ElementListReadError("profile system dialog changed before Back")
-    guard()
-    events.append(event)
-    adb(args.adb, args.serial, "shell", "input", "keyevent", "4", timeout=7)
-    def returned_profile():
+    def returned_profile(allowed_wait=windows, after_oppo_defer=False):
         for _ in range(4):
             time.sleep(.5)
             guard()
@@ -3833,13 +4409,56 @@ def recover_profile_system_dialog(args, current, guard, events):
             if len(active) == 1 and re.search(index, active[0]):
                 assert_requested_foreground(resumed, events)
                 return navigation_capture(args.adb, args.serial, guard, events)
-            if active and active != windows:
+            if active and active != allowed_wait:
+                if (after_oppo_defer and len(active) == 1
+                        and re.fullmatch(r"mCurrentFocus=Window\{[^\n}]+\bu0 com\.oplus\.ota\}", active[0])):
+                    return decline_auto_download((active, before[1]))
+                if package == "com.hihonor.android.pushagent":
+                    returned = resume_honor_after_notification(args, resumed, guard, events)
+                    if returned is not None:
+                        return returned
                 raise ElementListReadError("profile system dialog dismissal opened an unexpected foreground")
         return None
 
+    if direct_decline:
+        return decline_auto_download(before)
+    guard()
+    events.append(event)
+    back_error = None
+    try:
+        adb(args.adb, args.serial, "shell", "input", "keyevent", "4", timeout=7)
+    except subprocess.TimeoutExpired as error:
+        if not new_oem:
+            raise
+        back_error = error  # Unknown delivery: observe only; never send Back again.
     returned = returned_profile()
     if returned is not None:
         return returned
+    if back_error is not None:
+        raise back_error
+    if package == "com.oplus.ota" and state() == before:
+        # Back can leave the OTA prompt visible. Only its original same-window
+        # defer row can authorize a different input, and only once.
+        expected = oppo_update_later_bounds(tree_before_back)
+        if expected is not None:
+            for _ in range(2):
+                guard()
+                tree = capture(args.adb, args.serial)
+                if state() != before or oppo_update_later_bounds(tree) != expected:
+                    raise ElementListReadError("OPPO update defer row changed after Back")
+            guard()
+            _, (x1, y1, x2, y2) = expected
+            events.append("profile_oppo_update_defer_once")
+            try:
+                adb(args.adb, args.serial, "shell", "input", "tap",
+                    str((x1 + x2) // 2), str((y1 + y2) // 2), timeout=7)
+            except subprocess.TimeoutExpired:
+                events.append("profile_oppo_update_defer_receipt_unknown")
+            returned = returned_profile(after_oppo_defer=True)
+            if returned is not None:
+                events.append("profile_oppo_update_defer_same_slot")
+                return returned
+            raise ElementListReadError("OPPO update defer did not return to the requested app")
     if package == "com.android.settings" and state() == before:
         nodes = dialog_nodes()
         cancel = [n for n in nodes if n.get("resource-id") == "android:id/button2"
@@ -3968,6 +4587,12 @@ def prove_profile_identity(args, root, guard, events, expected):
                 continue
             raise ElementListReadError("account identity unproven: unsupported foreground before profile")
         assert_requested_foreground(current, events)
+        resumed = recover_minor_mode_reminder(args, root, current, guard, events)
+        if resumed is not None:
+            root = resumed
+            samples.clear()
+            hashes.clear()
+            continue
         if login_activity(current) or login_element_evidence(root, current, events):
             confirm_logged_out(args.adb, args.serial, root, guard, events)
         index = re.search(r"com\.xingin\.xhs/(?:com\.xingin\.xhs\.index\.v2\.IndexActivityV2|"
@@ -4112,6 +4737,9 @@ def collect_once(args):
         raise RuntimeError("requested Xiaohongshu app slot is not enabled")
     expected_identity = requested_account_id(device, args.app_slot)
     events = ["collection_window_days:" + str(args.days), "collection_reader:ui_elements_only"]
+    if getattr(args, "setup_wake_completed", False):
+        events.append("setup_wake_for_sensor_check_completed")
+        args.setup_wake_completed = False
     if getattr(args, "verification_pass", False):
         events.append("collection_verification_pass")
         events.extend(["data_center_loading_reopen:budget_carried"] * getattr(args, "used_loading_reopens", 0))
@@ -4121,7 +4749,10 @@ def collect_once(args):
     root = verification_entry(args, guard, events) if getattr(args, "verification_pass", False) else None
     if root is None:
         release_idle_poco(args.adb, args.serial, guard, events)
-        root = start_xhs(args.adb, args.serial, args.app_slot, guard, events)
+        if args.device_name == "141" and args.app_slot == "app1":
+            root = start_xhs(args.adb, args.serial, args.app_slot, guard, events, allow_141_resume=True)
+        else:
+            root = start_xhs(args.adb, args.serial, args.app_slot, guard, events)
         root = enter_creator_with_slot_retry(args, root, guard, events, expected_identity)
     else:
         proof = getattr(args, "verified_account_identity", {})
@@ -4517,6 +5148,31 @@ def collect(args):
     return first
 
 
+def restore_temporary_settings(adb_path, serial, settings):
+    """Restore each affected setting only while it matches our temporary value."""
+    errors = []
+    for scope, key, original, temporary in reversed(settings):
+        try:
+            current = adb(adb_path, serial, "shell", "settings", "get", scope, key, timeout=8).strip()
+            if current == original:
+                continue
+            if current != temporary:
+                errors.append(f"xhs_data_setting_restore_external_drift:{scope}:{key}")
+                continue
+            try:
+                adb(adb_path, serial, "shell", "settings", "put", scope, key, original, timeout=8)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                # The write may have reached Android. Verify by reading back.
+                pass
+            restored = adb(adb_path, serial, "shell", "settings", "get", scope, key, timeout=8).strip()
+            if restored == original:
+                continue
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            pass
+        errors.append(f"xhs_data_setting_restore_unconfirmed:{scope}:{key}")
+    return errors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--protocol", action="version", version="xhs_data_collect_v1")
@@ -4541,20 +5197,24 @@ def main():
                            "screen_off_timeout", timeout=8).strip()
     original_proximity = adb(args.adb, args.serial, "shell", "settings", "get", "global",
                              "enable_screen_on_proximity_sensor", timeout=8).strip()
-    extended_timeout = False
+    settings_to_restore = []
+    primary_error = None
     proximity_disabled = False
     try:
         if original_timeout.isdigit() and int(original_timeout) < 600000:
             assert_idle(args.device_cache, args.serial, args.device_name, args.task_id, args.app_slot, args.cancel_file)
+            settings_to_restore.append(("system", "screen_off_timeout", original_timeout, "600000"))
             adb(args.adb, args.serial, "shell", "settings", "put", "system",
                 "screen_off_timeout", "600000", timeout=8)
-            extended_timeout = True
         if original_proximity == "1":
             guard = lambda: assert_idle(args.device_cache, args.serial, args.device_name, args.task_id, args.app_slot, args.cancel_file)
             # Clear the sensor overlay before the normal startup lock check.
-            wake_if_asleep(args.adb, args.serial, guard, [], dismiss_lock=False)
+            prepared_wake = wake_if_asleep(args.adb, args.serial, guard, [], dismiss_lock=False)
+            if args.device_name == "141" and args.app_slot == "app1":
+                args.setup_wake_completed = prepared_wake
             if "ScreenOnProximitySensorGuide" in focus(args.adb, args.serial):
                 guard()
+                settings_to_restore.append(("global", "enable_screen_on_proximity_sensor", original_proximity, "0"))
                 adb(args.adb, args.serial, "shell", "settings", "put", "global",
                     "enable_screen_on_proximity_sensor", "0", timeout=8)
                 proximity_disabled = True
@@ -4572,13 +5232,17 @@ def main():
         result = collect(args)
         if proximity_disabled:
             result["recovery_events"].append("proximity_guard_temporarily_disabled")
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
-        if proximity_disabled:
-            adb(args.adb, args.serial, "shell", "settings", "put", "global",
-                "enable_screen_on_proximity_sensor", original_proximity, timeout=8)
-        if extended_timeout:
-            adb(args.adb, args.serial, "shell", "settings", "put", "system",
-                "screen_off_timeout", original_timeout, timeout=8)
+        restoration_errors = restore_temporary_settings(args.adb, args.serial, settings_to_restore)
+        if restoration_errors:
+            if primary_error is None:
+                error = RuntimeError("xhs_data_settings_restore_failed")
+                error.collector_restoration_errors = restoration_errors
+                raise error
+            primary_error.collector_restoration_errors = restoration_errors
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_name(output.name + ".tmp")
@@ -4594,5 +5258,8 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as error:
-        print(json.dumps({"error": str(error)}, ensure_ascii=False), file=sys.stderr)
+        diagnostic = {"error": str(error)}
+        if getattr(error, "collector_restoration_errors", None):
+            diagnostic["collectorRestorationErrors"] = error.collector_restoration_errors
+        print(json.dumps(diagnostic, ensure_ascii=False), file=sys.stderr)
         sys.exit(1)

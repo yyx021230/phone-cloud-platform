@@ -1,4 +1,6 @@
-// Explicit maintenance proof for a terminal PREVIEW. This retires tool ownership
+// Explicit maintenance proof for terminal tool ownership. Registered, closed
+// send readers keep their original claim/result; legacy recovery is preview-only.
+// This retires tool ownership
 // without rewriting the original business result or confirming remark writes.
 // Fresh maintenance evidence never replaces the original failure or PID proof.
 import {createHash} from 'node:crypto';
@@ -37,13 +39,27 @@ function terminalPreviewCleanupObserved(result) {
     && trace.events.every(event => PREVIEW_PHASES.has(event?.phase));
 }
 
-function registeredPreviewFailure(state,d,task,job){
+function terminalSendCleanupObserved(result) {
+  const trace=result?.diagnostic?.wecomExecution;
+  return result?.previewStatus==='send_attempted'
+    &&result.previewCode==='invitation_click_issued_delivery_unknown'
+    &&result.sendStatus==='unknown'&&result.invitationSent===null
+    &&result.remarkPhoneSet===true&&result.remarkSaveStatus==='confirmed'
+    &&trace?.phase==='cleanup'&&trace.cleanupConfirmed===true
+    &&Number.isFinite(trace.elapsedMs)&&trace.elapsedMs>0
+    &&Array.isArray(trace.events)&&trace.events.length<=24
+    &&trace.events.some(e=>e?.phase==='invitation_send')
+    &&trace.events.some(e=>e?.phase==='cleanup')
+    &&trace.events.every(e=>PREVIEW_PHASES.has(e?.phase)||['send_claim','invitation_send'].includes(e?.phase));
+}
+
+function registeredPreviewFailure(state,d,task,job,{afterSend=false}={}){
   const v=d.verification,verify=state.windowsTasks.find(t=>t.taskId===v?.verificationTaskId);
-  if(![task,job].every(x=>terminalPreviewCleanupObserved(x.result))
+  if(![task,job].every(x=>(afterSend?terminalSendCleanupObserved:terminalPreviewCleanupObserved)(x.result))
     ||d.causal?.protocol!=='wecom-causal-v1'||d.causal?.bootstrap?.bindingNonce!==d.binding.nonce
     ||!Number.isFinite(Date.parse(d.hostClosedAt))||d.proof
     ||!verify||verify.status!=='failed'||verify.type!=='wecom_cleanup_verify'
-    ||!['wecom_cleanup_verify_timeout','wecom_cleanup_causal_context_unconfirmed'].includes(verify.result?.errorCode)
+    ||!['wecom_cleanup_verify_timeout','wecom_cleanup_causal_context_unconfirmed',...(afterSend?['wecom_cleanup_proof_invalid']:[])].includes(verify.result?.errorCode)
     ||verify.agentId!==d.binding.agentId||verify.deviceId!==d.binding.deviceId||verify.adbSerial!==d.binding.serial
     ||!equal(verify.payload?.physicalCleanup,d.binding)
     ||!['verificationId','verificationNonce','verificationTaskId'].every(k=>typeof v?.[k]==='string'&&v[k]&&verify.payload?.[k]===v[k])
@@ -53,7 +69,7 @@ function registeredPreviewFailure(state,d,task,job){
   // A rejected causal proof is not success. An explicitly requested new
   // maintenance proof may establish the current facts only if the original
   // server-issued challenge is still fully bound to that failed verifier.
-  if(verify.result.errorCode==='wecom_cleanup_causal_context_unconfirmed'
+  if(['wecom_cleanup_causal_context_unconfirmed','wecom_cleanup_proof_invalid'].includes(verify.result.errorCode)
     &&(!exact(v.challenge,['protocol','epoch','verificationLeaseId','challengeId'])
       ||v.challenge.protocol!==v.causalLease.protocol||v.challenge.epoch!==v.causalLease.epoch
       ||v.challenge.verificationLeaseId!==v.causalLease.leaseId||!id(v.challenge.challengeId)))return null;
@@ -74,13 +90,21 @@ export function originalRecoveryContext(state,lock){
     ||job.windowsTaskId!==task.taskId||task.payload?.automationJobId!==job.jobId||job.lockId!==d.originalLockId
     ||job.agentId!==b.agentId||job.adbSerial!==b.serial||task.payload.appSlot!==b.appSlot||task.payload.androidUser!==b.androidUser
     ||job.wecomAppSlot!==b.appSlot||job.wecomAndroidUser!==b.androidUser||task.payload.phoneNumber!==job.phoneNumber
-    ||!equal(task.payload.physicalCleanup,b)||task.payload.mode!=='preview'||task.payload.previewOnly!==true||job.wecomMode!=='preview'
-    ||job.wecomSendClaimAt||job.wecomSendClaim||[task,job].some(x=>x.result?.sendClaimed===true)||task.result?.invitationSent!==false||job.result?.invitationSent!==false
-    ||task.result?.sendStatus!=='not_attempted'||job.result?.sendStatus!=='not_attempted')recoveryFail('ineligible');
-  const legacy=d.hosts===null&&d.hostClosedAt===''&&d.verification===null&&!d.causal
+    ||!equal(task.payload.physicalCleanup,b))recoveryFail('ineligible');
+  const beforeSend=task.payload.mode==='preview'&&task.payload.previewOnly===true&&job.wecomMode==='preview'
+    &&!job.wecomSendClaimAt&&!job.wecomSendClaim&&![task,job].some(x=>x.result?.sendClaimed===true)
+    &&[task,job].every(x=>x.result?.invitationSent===false&&x.result?.sendStatus==='not_attempted');
+  // A separate physical proof may retire an already closed send reader. It
+  // never changes the original send claim, unknown result or callback state.
+  const afterSend=task.payload.mode==='send'&&task.payload.previewOnly===false&&job.wecomMode==='send'
+    &&Number.isFinite(Date.parse(job.wecomSendClaimAt))
+    &&Date.parse(job.wecomSendClaimAt)<=Date.parse(d.originalTerminalAt)
+    &&[task,job].every(x=>terminalSendCleanupObserved(x.result));
+  if(!beforeSend&&!afterSend)recoveryFail('ineligible');
+  const legacy=beforeSend&&d.hosts===null&&d.hostClosedAt===''&&d.verification===null&&!d.causal
     &&[task,job].every(x=>x.result?.previewStatus==='blocked'&&x.result?.previewCode==='wecom_cleanup_host_unconfirmed'
       &&x.result?.message==='wecom_cleanup_host_unconfirmed'&&x.result?.errorCode==='task_failed');
-  const retiredProducer=legacy?null:registeredPreviewFailure(state,d,task,job);
+  const retiredProducer=legacy?null:registeredPreviewFailure(state,d,task,job,{afterSend});
   if(!legacy&&!retiredProducer)recoveryFail('ineligible');
   const original=state.deviceLocks.find(l=>l.lockId===d.originalLockId);
   if(!original||original.deviceId!==b.deviceId||original.taskId!==job.jobId||original.lockType!==task.type

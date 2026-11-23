@@ -1,5 +1,59 @@
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 from wecom_cleanup import cleanup_reader, MAIN, TEST, ABSENT, parse_pids, pid_command
+
+
+@unittest.skipUnless(os.name == 'posix' and shutil.which('sh'), 'Android shell fixture requires a POSIX shell')
+class PocoProcessIdentityTests(unittest.TestCase):
+    def sample(self, ids, identities, *, exit_code=0):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc = root / 'proc'
+            for pid, (leader, uid, package) in identities.items():
+                process = proc / pid
+                process.mkdir(parents=True)
+                (process / 'status').write_text(f'Tgid:\t{leader}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n')
+                (process / 'cmdline').write_bytes(package.encode() + b'\0')
+            stub = root / 'pidof'
+            stub.write_text('#!/bin/sh\nprintf "%s" "$STUB_IDS"\nexit "$STUB_EXIT"\n')
+            stub.chmod(0o700)
+            command = pid_command(MAIN).replace('/proc/', str(proc) + '/')
+            env = dict(os.environ, PATH=f'{root}:{os.defpath}', STUB_IDS=ids, STUB_EXIT=str(exit_code))
+            result = subprocess.run(['sh', '-c', command], env=env, capture_output=True, text=True, check=True, timeout=5)
+            return parse_pids(result.stdout)
+
+    def test_202_thread_and_leader_count_once_even_if_only_thread_is_reported(self):
+        identities = {
+            '8350': ('32417', '10318', MAIN),
+            '32417': ('32417', '10318', MAIN),
+        }
+        for ids in ('8350 32417', '32417 8350', '8350'):
+            with self.subTest(ids=ids):
+                self.assertEqual(self.sample(ids, identities), ['32417'])
+
+    def test_distinct_application_processes_stay_distinct(self):
+        identities = {
+            '32417': ('32417', '10318', MAIN),
+            '8350': ('8350', '99910318', MAIN),
+        }
+        self.assertEqual(self.sample('8350 32417', identities), ['8350', '32417'])
+
+    def test_incomplete_or_contradictory_identity_is_neither_candidate_nor_absence(self):
+        for identities in (
+                {'8350': ('32417', '10318', MAIN)},
+                {'8350': ('32417', '10318', MAIN), '32417': ('32417', '99910318', MAIN)},
+                {'8350': ('32417', '10318', MAIN), '32417': ('32417', '10318', TEST)}):
+            with self.subTest(identities=identities), self.assertRaises(ValueError):
+                self.sample('8350', identities)
+        with self.assertRaises(ValueError):
+            self.sample('$(unexpected)', {})
+        with self.assertRaises(ValueError):
+            self.sample('8350', {}, exit_code=1)
+        self.assertEqual(self.sample('', {}, exit_code=1), [])
 
 
 class ReaderCleanupTests(unittest.TestCase):

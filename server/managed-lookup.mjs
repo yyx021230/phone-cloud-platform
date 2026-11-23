@@ -176,7 +176,8 @@ export function createManagedLookupService({store,adapter,now=Date.now,probePhon
         return;
       }
       delete c.roundStopOfflineSince;
-      if(c.phase!=='stopping'&&adapter.canStop(c)&&(channelActive(c)||activeCount(s)<s.config.concurrency)){await adapter.stop(c,tx);c.phase='stopping';}
+      const cleanupControlHeld=(c.offlineHandoffAt!==undefined||c.roundStopDetachedAt!==undefined)&&adapter.screenActive?.(c);
+      if(c.phase!=='stopping'&&adapter.canStop(c)&&!cleanupControlHeld&&(channelActive(c)||activeCount(s)<s.config.concurrency)){await adapter.stop(c,tx);c.phase='stopping';}
       return;
     }
     // Losing transport does not end the customer's lookup. Fence only the
@@ -423,7 +424,8 @@ export function createManagedLookupService({store,adapter,now=Date.now,probePhon
           now()-c.roundStopOfflineSince<ROUND_STOP_OFFLINE_GRACE_MS||!adapter.quarantineRoundStop;
       }
       if(c.roundStopOfflineSince!==undefined)return false;
-      return c.phase==='stopping'||(!channelActive(c)&&activeCount(s)>=s.config.concurrency);
+      const cleanupControlHeld=(c.offlineHandoffAt!==undefined||c.roundStopDetachedAt!==undefined)&&adapter.screenActive?.(c);
+      return c.phase==='stopping'||cleanupControlHeld||(!channelActive(c)&&activeCount(s)>=s.config.concurrency);
     }
     if(adapter.isOffline?.(c)||c.offlineHandoffSince!==undefined)return false;
     if(c.readinessProof&&!readiness.valid(s,c))return false;

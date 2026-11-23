@@ -1790,7 +1790,7 @@ function renderUserDeviceDetailPanel(device) {
       ${profileFact("SIM 卡数量", String(sims.length || 0))}
       ${profileFact("短信总数", `${device.smsLibraryCount || state.userDeviceSmsTotal || 0} 条`, "ok")}
       ${profileFact("最后同步时间", shortTime(device.lastSeenAt || device.updatedAt || device.lastHeartbeatAt))}
-      ${profileFact("当前使用者", device.occupancy ? `${device.occupancy.ownerLabel} · ${device.occupancy.label}${device.occupancy.startedAt ? ` · ${shortTime(device.occupancy.startedAt)}` : ""}` : "未占用", device.occupancy ? "warn" : "ok")}
+      ${device.occupancy?.deviceFault ? profileFact("设备状态", device.occupancy.label, "warn") : profileFact("当前使用者", device.occupancy ? `${device.occupancy.ownerLabel} · ${device.occupancy.label}${device.occupancy.startedAt ? ` · ${shortTime(device.occupancy.startedAt)}` : ""}` : "未占用", device.occupancy ? "warn" : "ok")}
     </div>
     <div class="device-profile-resources">
       <section>
@@ -1840,6 +1840,7 @@ async function refreshLookupCardsOnly(){
 function renderDeviceOccupancy(device) {
   const occupancy = device?.occupancy;
   if (!occupancy) return renderLookupCardSlot(device);
+  if (occupancy.deviceFault) return `<div class="device-occupancy-line"><small>${escapeHtml(occupancy.label)}</small></div>${renderLookupCardSlot(device)}`;
   const startedAt = occupancy.startedAt ? shortTime(occupancy.startedAt) : "刚刚";
   return `
     <div class="device-occupancy-line" title="${escapeHtml(`${occupancy.ownerLabel} · ${occupancy.label} · ${startedAt}`)}">
@@ -2972,7 +2973,7 @@ function renderDevices() {
       const statusLine = feedback.message || (isSaving ? "正在保存设备资料..." : isListing ? "正在更新上架状态..." : "");
       const app1 = (device.xhsAccounts || []).find((item) => item.appSlot === "app1") || {};
       const app2 = (device.xhsAccounts || []).find((item) => item.appSlot === "app2") || {};
-      const occupancyText = device.occupancy ? `${device.occupancy.ownerLabel} · ${device.occupancy.label}` : "";
+      const occupancyText = device.occupancy ? [device.occupancy.ownerLabel, device.occupancy.label].filter(Boolean).join(" · ") : "";
       const adbState = String(device.adb?.state || "").trim().toLowerCase();
       const adbStateText = adbState === "device" ? "ADB 在线" : adbState === "unauthorized" ? "ADB 未授权" : adbState === "missing" || !adbState ? "未连接" : `ADB ${adbState}`;
       return `

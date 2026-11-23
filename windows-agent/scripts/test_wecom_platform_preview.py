@@ -9,27 +9,47 @@ import json
 import unittest
 from unittest.mock import patch
 import wecom_platform_preview as host
+from wecom_cleanup import ABSENT, MAIN, TEST, pid_command
 from wecom_cleanup_contract import CausalLeaseBudget
 
 def checked_pid_shell(fn):
+    checked_commands = {pid_command(package): f'pidof {package}' for package in (MAIN, TEST)}
     def invoke(cmd, keep=False):
-        checked = '; code=$?;' in cmd
-        original = cmd.split(';', 1)[0] if checked else cmd
+        original = checked_commands.get(cmd, cmd)
         value = fn(original, keep=True) if keep else fn(original)
-        return '__WECOM_PID_ABSENT_V1__' if checked and not value else value
+        return ABSENT if cmd in checked_commands and not value else value
     return invoke
 
 class HostGuardTests(unittest.TestCase):
+    def setUp(self):
+        # Exercise the third single-slot profile without publishing its live binding.
+        fixture = patch.dict(host.DEVICES, {'201': dict(host.DEVICES['202'], serial='fixture-single-201')})
+        fixture.start()
+        self.addCleanup(fixture.stop)
+
     def config(self, number="25"):
         row=host.DEVICES[number]
         return dict(taskId="fixture-task",deviceId="adb:"+row["serial"],serial=row["serial"],deviceNumber=number,
                     androidUser=row["androidUser"],phoneNumber="13800138000",previewOnly=True,
                     agentId="fixture-agent",serverBaseUrl="http://127.0.0.1:8787",agentToken="fixture-only-token")
 
-    def test_exact_legacy_and_two_local_single_account_devices_and_users(self):
-        self.assertEqual(set(host.DEVICES),{'23','25','43','59','93','145','155','157','200','202'})
+    def test_send_verifier_records_latest_page_without_waking_or_replaying_input(self):
+        before = host.w.Screen(host.w.PACKAGE, ())
+        after = host.w.Screen(host.w.PACKAGE, (host.w.Node(
+            'android.widget.TextView', '查找失败', 'android:id/message'),))
+        with patch.object(host.w.PocoPreviewDriver, 'snapshot', side_effect=[before, after]) as read:
+            driver = host.PreviewRemarkEntryDriver(None, None, None,
+                wake_if_needed=lambda: self.fail('the send verifier must be read-only'))
+            driver.last_observed_page = before
+            self.assertEqual(host.invitation._post_send_snapshot(driver), before)
+            self.assertEqual(host.invitation._post_send_snapshot(driver), after)
+            self.assertEqual(driver.last_observed_page, after)
+            self.assertEqual(read.call_count, 2)
+
+    def test_exact_legacy_and_three_registered_single_account_devices_and_users(self):
+        self.assertEqual(set(host.DEVICES),{'23','25','43','59','93','145','155','157','200','201','202'})
         for number in host.DEVICES:self.assertEqual(host.validate_config(self.config(number))["androidUser"],999 if number=="155" else 0)
-        for number in ('200','202'):
+        for number in ('200','201','202'):
             self.assertEqual(host.DEVICES[number]['appSlots'],{'main':0})
             self.assertEqual(host.DEVICES[number]['elementInput'],'adb_v1')
             self.assertEqual(host.DEVICES[number]['rpcSession'],'loopback_v1')
@@ -96,16 +116,41 @@ class HostGuardTests(unittest.TestCase):
             calls.append(cmd)
             if cmd.startswith("pm "):return "package:fixture"
             if cmd == "pidof com.netease.open.pocoservice":
-                counts["pid"]+=1;return "" if counts["pid"]<=2 else "123"
+                counts["pid"]+=1;return "" if counts["pid"]<=2 else "123\n123"
             if cmd.startswith("cat /proc/"):return stat
             if keep:return SimpleNamespace(close=lambda:calls.append("instrument_closed"))
             return ""
         sock=SimpleNamespace(close=lambda:None)
-        with patch.object(host,"adb_identity",return_value=1),patch.object(host,"lease_valid",return_value=True),patch.object(host,"shell",side_effect=checked_pid_shell(shell)),patch.object(host,"host",return_value="12345"),patch.object(host,"health",return_value=False),patch.object(host,"connection",return_value=sock),patch.object(host,"command"),patch.object(host.time,"monotonic",side_effect=now),patch.object(host.time,"sleep"):
-            with self.assertRaisesRegex(host.SafeStop,"poco_not_ready"):host.run_host(self.config())
+        def capture(driver):
+            calls.append("capture_failure")
+            self.assertIsNone(driver)
+            return {"state": "unavailable", "reason": "page_not_observed"}, None
+        with patch.object(host,"adb_identity",return_value=1),patch.object(host,"lease_valid",return_value=True),patch.object(host,"shell",side_effect=checked_pid_shell(shell)),patch.object(host,"host",return_value="12345"),patch.object(host,"health",return_value=False),patch.object(host,"connection",return_value=sock),patch.object(host,"command"),patch.object(host.time,"monotonic",side_effect=now),patch.object(host.time,"sleep"),patch.object(host,"capture_leased_failure",side_effect=capture):
+            with self.assertRaisesRegex(host.SafeStop,"poco_not_ready"):host.run_host(self.config(), capture_failures=True)
         self.assertIn("am force-stop com.netease.open.pocoservice",calls)
+        self.assertLess(calls.index("capture_failure"), calls.index("am force-stop com.netease.open.pocoservice"))
         self.assertIn("instrument_closed",calls)
         self.assertNotIn("input keyevent 224",calls)
+
+    def test_distinct_poco_processes_after_launch_never_get_claimed_or_stopped(self):
+        calls = []
+        def shell(command):
+            calls.append(command)
+            if command.startswith('pm '):
+                return 'package:fixture'
+            if command == 'pidof ' + MAIN and any('TestActivity' in call for call in calls):
+                return '32417\n8350'
+            return ''
+
+        def adb_host(command):
+            return {'10080': '30000', '10081': '30001'}.get(command.rsplit(':', 1)[-1], '')
+
+        with patch.object(host, 'adb_identity', return_value=1), patch.object(host, 'lease_valid', return_value=True), \
+                patch.object(host, 'shell', side_effect=checked_pid_shell(shell)), patch.object(host, 'host', side_effect=adb_host), \
+                patch.object(host, 'prepare_screen_before_poco', return_value=True):
+            with self.assertRaisesRegex(host.SafeStop, 'poco_owner_unconfirmed'):
+                host.run_host(self.config('202'))
+        self.assertFalse(any('am instrument' in command or command == 'am force-stop ' + MAIN for command in calls))
 
     def test_instrumentation_replacement_is_cleaned_when_health_never_becomes_ready(self):
         calls=[]; count=[0]; clock=[0]
@@ -125,7 +170,7 @@ class HostGuardTests(unittest.TestCase):
         self.assertNotIn("input keyevent 224",calls)
 
     def test_every_main_and_clone_restarts_only_bound_slot_once_before_poco(self):
-        for number,user in [('25',0),('155',999),('23',0),('155',0),('200',0),('202',0)]:
+        for number,user in [('25',0),('155',999),('23',0),('155',0),('200',0),('201',0),('202',0)]:
             calls=[];count=[0];clock=[0]
             def now():clock[0]+=.5;return clock[0]
             def shell(cmd,keep=False):
@@ -162,6 +207,67 @@ class HostGuardTests(unittest.TestCase):
                 with self.assertRaises(expected):host.run_host(self.config('23'))
             self.assertEqual(calls.count('am force-stop --user 0 com.tencent.wework'),1)
             self.assertFalse(any(cmd.startswith('am start ')or'pm clear'in cmd for cmd in calls))
+
+    def test_warm_task_restarts_wecom_without_launching_another_poco_worker(self):
+        calls = []
+        value = dict(self.config('202'), reusePoco=True, requireRemarkPhone=True,
+                     physicalCleanup={'binding': 'fixture'}, causalLease=dict(protocol='wecom-causal-v1',
+                         epoch='fixture-epoch', leaseId='fixture-lease', purpose='business'))
+        reader = dict(pid='123', start='789', ports=[30000, 30001])
+        cached = SimpleNamespace(read=lambda: reader, reuse=lambda r: r == reader,
+                                 owned=lambda r: r == reader, save=lambda *_, **__: None, discard=lambda: None)
+
+        def shell(command):
+            calls.append(command)
+            if command.startswith('pm '):
+                return 'package:fixture'
+            if command == 'pidof com.netease.open.pocoservice':
+                return '123'
+            return ''
+
+        with patch.object(host, 'validate_config', return_value=value), patch.object(host, 'adb_identity', return_value=1), \
+                patch.object(host, 'lease_valid', return_value=True), patch.object(host, 'reusable_poco', return_value=cached), \
+                patch.object(host, 'shell', side_effect=checked_pid_shell(shell)), patch.object(host, 'health', return_value=True), \
+                patch.object(host, 'prepare_screen_before_poco', return_value=True), patch.object(host, 'cleanup_reader', return_value=True), \
+                patch.object(host, 'host', side_effect=AssertionError('already has both forwards')):
+            with self.assertRaisesRegex(host.SafeStop, 'wecom_activity_unconfirmed'):
+                host.run_host(value)
+        self.assertEqual(calls.count('am force-stop --user 0 com.tencent.wework'), 1)
+        self.assertFalse(any('TestActivity' in command or 'am instrument' in command for command in calls))
+
+    def test_cold_reusable_reader_keeps_the_waiting_android_instrumentation(self):
+        for nohup in (True, False):
+            with self.subTest(nohup=nohup):
+                calls = []
+                value = dict(self.config('202'), reusePoco=True, requireRemarkPhone=True,
+                             physicalCleanup={'binding': 'fixture'}, causalLease=dict(protocol='wecom-causal-v1',
+                                 epoch='fixture-epoch', leaseId='fixture-lease', purpose='business'))
+                cache = SimpleNamespace(read=lambda: None, save=lambda *_, **__: None, discard=lambda: None)
+
+                def shell(command, keep=False):
+                    calls.append((command, keep))
+                    if command.startswith('pm '): return 'package:fixture'
+                    if command == 'command -v nohup': return '/system/bin/nohup\n' if nohup else ''
+                    if command.startswith('nohup '): return '__WECOM_POCO_BACKGROUND_V1__\n'
+                    if command == 'pidof com.netease.open.pocoservice' and any('TestActivity' in cmd for cmd, _ in calls):
+                        return '123'
+                    if command == 'cat /proc/123/stat': return '123 (poco) ' + ' '.join(['S'] + ['0'] * 18 + ['789'])
+                    if keep: return SimpleNamespace(close=lambda: None)
+                    return ''
+
+                with patch.object(host, 'validate_config', return_value=value), patch.object(host, 'adb_identity', return_value=1), \
+                        patch.object(host, 'lease_valid', return_value=True), patch.object(host, 'reusable_poco', return_value=cache), \
+                        patch.object(host, 'shell', side_effect=checked_pid_shell(shell)), patch.object(host, 'health', return_value=True), \
+                        patch.object(host, 'prepare_screen_before_poco', return_value=True), patch.object(host, 'cleanup_reader', return_value=True), \
+                        patch.object(host, 'host', side_effect=['30000', '30001']):
+                    with self.assertRaisesRegex(host.SafeStop, 'wecom_activity_unconfirmed'):
+                        host.run_host(value)
+                starts = [(command, keep) for command, keep in calls if 'am instrument ' in command]
+                self.assertEqual(len(starts), 1)
+                command, keep = starts[0]
+                self.assertIn('am instrument -w ', command)
+                self.assertEqual(command.startswith('nohup '), nohup)
+                self.assertEqual(keep, not nohup)
 
     def test_driver_runs_normal_wake_guard_before_reading_page(self):
         from test_wecom_invite_preview import HOME,Poco

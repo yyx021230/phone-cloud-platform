@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createHash,randomBytes} from 'node:crypto';
-import {spawn} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -13,6 +13,7 @@ import {fileURLToPath} from 'node:url';
 import pg from 'pg';
 import {createSimulatedWecomCleanup} from './wecom-causal-fixture.mjs';
 import {WECOM_PREVIEW_DEVICES as phones} from './wecom-preview.mjs';
+import {previewOperationFingerprint} from './wecom-preview.mjs';
 
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const root=path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -139,6 +140,14 @@ test(`CPS external HTTP lifecycle (${long?'real 121-second timeout':'short defau
     let payload;if(result==='frequency')payload={status:'failed',result:{previewStatus:'blocked',previewCode:'wecom_add_friend_too_frequent',sendStatus:'not_attempted',invitationSent:false,addFriendLimitConfirmed:true,addFriendLimitProof:'wecom_system_dialog_v1'}};
     else if(result==='duplicate')payload={status:'failed',result:{previewStatus:'blocked',previewCode:'already_contact',sendStatus:'not_attempted',invitationSent:false,remarkSaveStatus:'not_attempted'}};
     else{await platformCall('POST','/api/v1/windows-agents/cps-fixture-agent/wecom-preview-tasks/'+task.taskId+'/send-claim',agent,{},201);claims.set(task.payload.automationJobId,(claims.get(task.payload.automationJobId)||0)+1);payload={status:'succeeded',result:{previewStatus:'send_attempted',previewCode:'invitation_click_issued_delivery_unknown',sendStatus:'unknown',invitationSent:null,remarkSaveStatus:'confirmed',remarkPhoneSet:true,...(result==='success'?{invitationRequestConfirmed:true,invitationRequestProof:'wecom_system_dialog_v1'}:{})}};}
+    if(result==='prearmed'||result==='returned'){
+      const p=task.payload;
+      const context={taskId:task.taskId,androidUser:p.androidUser,operationFingerprint:previewOperationFingerprint({wecomMode:'send',wecomRequireRemarkPhone:true,wecomRemarkName:p.remarkName,wecomDescription:p.description,phoneNumber:p.phoneNumber,deviceId:task.deviceId,wecomAndroidUser:p.androidUser})};
+      const env=Object.fromEntries(['PATH','HOME','TEMP','TMP','TMPDIR'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
+      const script=result==='returned'?'verification/wecom-send-confirm-20261118/simulate-return.py':'verification/wecom-send-ack-20261117/simulate-notice.py';
+      const native=spawnSync('python3',[script],{cwd:root,input:JSON.stringify({...context,phoneNumber:p.phoneNumber}),encoding:'utf8',timeout:3000,maxBuffer:65536,env:{...env,PYTHONDONTWRITEBYTECODE:'1'}});
+      assert.equal(native.status,0,native.stderr);payload.result=JSON.parse(native.stdout);
+    }
     payload.result=compactAgentStatus(payload.result);
     await platformCall('POST','/api/v1/windows-agent-tasks/'+task.taskId+'/status',agent,payload);active.delete(task.taskId);
   };
@@ -184,7 +193,10 @@ test(`CPS external HTTP lifecycle (${long?'real 121-second timeout':'short defau
     const accepted=await call(dispatchPath,input);
     assert.equal(accepted.status,200);assert.equal(accepted.body.success,true);assert.equal(accepted.body.code,200);
     main=await pick();assert.equal(main.payload.appSlot,'main');assert.equal(main.payload.androidUser,0);assert.equal(main.payload.deviceNumber,'155');
-    await finish(main);await waitStage(201,'completed');
+    await finish(main,'returned');await waitStage(201,'completed');
+    const projected=(await jobs()).find(j=>j.jobId===main.payload.automationJobId);
+    assert.equal(projected.result.invitationRequestProof,'wecom_send_return_v1');
+    assert.equal(projected.result.invitationRequestEvidence.taskId,main.taskId);
     const callbacks=callbackRequests.filter(r=>r.lead_id===201);assert.equal(callbacks.length,2);assert.notEqual(callbacks[0].nonce,callbacks[1].nonce);assert.equal(applied.get(201),'success');
     for(const callback of callbacks){
       assert.deepEqual(Object.keys(callback).sort(),['app_id','lead_id','nonce','remark_phone_set','result','sign','timestamp']);
@@ -195,7 +207,7 @@ test(`CPS external HTTP lifecycle (${long?'real 121-second timeout':'short defau
   await t.test('main and clone bind distinct Android users and share one physical busy fence',async()=>{
     callbackPolicy.set(202,'ack_lost_once');assert.equal((await call(dispatchPath,lead(202,'member_155_clone'))).body.success,true);
     const clone=await pick();assert.equal(clone.payload.appSlot,'clone');assert.equal(clone.payload.androidUser,999);assert.equal(clone.payload.deviceNumber,'155');
-    const status=(await call(devicesPath,{})).body.result;assert.equal(status.capacity.remaining,0);const list=status.devices.find(d=>d.device_number==='155');assert.equal(list.busy,true);assert.ok(list.accounts.every(a=>a.available===false));
+    const status=(await call(devicesPath,{})).body.result;assert.deepEqual(status.capacity,{limit:3,active:2,remaining:1});const list=status.devices.find(d=>d.device_number==='155');assert.equal(list.busy,true);assert.ok(list.accounts.every(a=>a.available===false));
     assert.equal((await call(dispatchPath,lead(203,'member_155_main','13900139001'))).body.code,2003);
     await finish(clone);await waitStage(202,'completed');assert.equal(callbackRequests.filter(r=>r.lead_id===202).length,2);assert.equal(applied.get(202),'success');assert.equal(claims.get(clone.payload.automationJobId),1);
     assert.equal((await jobs()).length,3);

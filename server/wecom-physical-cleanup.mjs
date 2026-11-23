@@ -158,6 +158,11 @@ export function publicWecomCleanupState(lock) {
   const missingHost = Boolean(duty?.originalTerminalAt && !duty.hosts);
   const missingClose = Boolean(duty?.originalTerminalAt && duty.hosts && !duty.hostClosedAt);
   const phase = missingHost || missingClose ? "maintenance" : allowed.has(duty?.phase) ? duty.phase : "maintenance";
-  return { phase, label: phase === "maintenance" ? "企微清理待确认 · 需单机维护" : "企微清理待确认",
-    ...(missingHost ? { reason: "host_evidence_missing" } : missingClose ? { reason: "host_close_unconfirmed" } : {}) };
+  if (duty?.binding && !duty.originalTerminalAt && ["awaiting_host", "awaiting_host_close"].includes(phase)) {
+    return { phase, label: "企微加好友" };
+  }
+  const canRecheck = Boolean(duty?.hosts?.length && duty?.causal?.bootstrap) || duty?.releaseOnWorkerExit === true;
+  return { phase, label: canRecheck ? "企微设备异常 · 等待自动复查" : "企微设备异常 · 需单机核查",
+    reason: missingHost || !duty?.hosts?.length ? "host_evidence_missing"
+      : missingClose ? "host_close_unconfirmed" : "worker_exit_release_pending" };
 }
