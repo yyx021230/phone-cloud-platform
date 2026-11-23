@@ -681,9 +681,11 @@ export function createManagedLookupService({store,adapter,now=Date.now,probePhon
             const order=last<0?clients:[...clients.slice(last+1),...clients.slice(0,last+1)];
             let selected;
             clientSelection: for(const clientId of order){
-              // FIFO among dispatchable requests. A reroute excluded from all
-              // current proofs must not idle phones that can serve later work.
-              for(const r of waiting.filter(r=>r.clientId===clientId&&r.purpose!=='readiness_probe')){
+              // Newest accepted business first within the client's fair turn.
+              // Requests are append-only in acceptance order (retained on retry
+              // and reload); reverse a filtered copy, including timestamp ties.
+              // Skip blocked work without idling an otherwise usable phone.
+              for(const r of waiting.filter(r=>r.clientId===clientId&&r.purpose!=='readiness_probe').reverse()){
               if(r.waitForLookupId&&s.channels.some(c=>c.requestId===r.waitForLookupId))continue;
               const used=new Set(r.attempts.map(a=>a.deviceId)),candidates=[];
               for(const d of s.devices){

@@ -35,7 +35,8 @@ test('confirmed stop does not roll back another phone result or collide with the
   assert.equal(f.store.snapshot().requests.find(r=>r.lookupId==='done118').status,'succeeded');
   assert.deepEqual(f.events,[{kind:'query',device:'d118'}]);
   assert.equal(f.service.reserved('d130'),undefined);
-  assert.equal(f.store.snapshot().requests.find(r=>r.lookupId==='next2').status,'queued');
+  assert.equal(f.store.snapshot().requests.find(r=>r.lookupId==='next1').status,'queued');
+  assert.equal(f.store.snapshot().requests.find(r=>r.lookupId==='next2').status,'running');
   await f.service.tick();
   assert.deepEqual(f.events,[{kind:'query',device:'d118'},{kind:'start',device:'d130'}]);
   assert.equal(f.service.admin().counts.executing,2);

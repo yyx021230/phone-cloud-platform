@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 
 // Cache-only preflight. Wait for the server's reservation to reach this Agent
@@ -48,6 +48,20 @@ export async function waitForXhsDataReservation(task, { deviceCachePath, signal,
   }
 }
 
+async function writeCurrentSettingsJournal(recoveryPath, recovery) {
+  const temporary = `${recoveryPath}.${randomUUID()}.tmp`;
+  await fs.writeFile(temporary, JSON.stringify(recovery), { flag: "wx", mode: 0o600 });
+  try {
+    // Link atomically without replacing a journal for this exact delivery.
+    await fs.link(temporary, recoveryPath);
+  } catch (error) {
+    if (error.code === "EEXIST") throw new Error("xhs_data_duplicate_current_task", { cause: error });
+    throw error;
+  } finally {
+    await fs.unlink(temporary).catch(() => {});
+  }
+}
+
 // Only this task's subprocess is added. Existing scan, screen and ADB scheduling
 // continue to own device exclusion and task cancellation.
 export async function runXhsDataCollection(task, { config, run, adb, signal, cacheDir, deviceCachePath }) {
@@ -60,9 +74,8 @@ export async function runXhsDataCollection(task, { config, run, adb, signal, cac
   const folder = path.join(cacheDir, "xhs-data-collection");
   await fs.mkdir(folder, { recursive: true });
   const serialKey = createHash("sha256").update(String(task.adbSerial).toLowerCase()).digest("hex").slice(0, 16);
-  if ((await fs.readdir(folder)).some((name) => name.startsWith(`${serialKey}-`) && name.endsWith(".settings.json"))) {
-    throw new Error("xhs_data_settings_recovery_pending");
-  }
+  // An earlier task's journal is for reconciliation only. Daily admission
+  // uses the current device state and reservation, checked by the caller.
   const outputPath = path.join(folder, `${task.taskId}.json`);
   const cancelPath = path.join(folder, `${task.taskId}.cancel`);
   const recoveryPath = path.join(folder, `${serialKey}-${task.taskId}.settings.json`);
@@ -83,9 +96,6 @@ export async function runXhsDataCollection(task, { config, run, adb, signal, cac
   const original = [];
   const startedAt = Date.now();
   let executionError = null;
-  await fs.unlink(outputPath).catch((error) => { if (error.code !== "ENOENT") throw error; });
-  await fs.unlink(cancelPath).catch((error) => { if (error.code !== "ENOENT") throw error; });
-  signal?.addEventListener("abort", onCancel, { once: true });
   try {
     if (signal?.aborted) throw signal.reason || new Error("automation_task_cancelled");
     for (const [scope, key] of settings) {
@@ -94,9 +104,12 @@ export async function runXhsDataCollection(task, { config, run, adb, signal, cac
     const recovery = { schemaVersion: 1, taskId: task.taskId, serial: task.adbSerial,
       deviceName: task.payload.deviceName, capturedAt: new Date().toISOString(),
       settings: settings.map(([scope, key], index) => ({ scope, key, original: original[index] })) };
-    await fs.writeFile(`${recoveryPath}.tmp`, JSON.stringify(recovery));
-    await fs.rename(`${recoveryPath}.tmp`, recoveryPath);
+    await writeCurrentSettingsJournal(recoveryPath, recovery);
     recoveryWritten = true;
+    await fs.unlink(outputPath).catch((error) => { if (error.code !== "ENOENT") throw error; });
+    await fs.unlink(cancelPath).catch((error) => { if (error.code !== "ENOENT") throw error; });
+    signal?.addEventListener("abort", onCancel, { once: true });
+    if (signal?.aborted) throw signal.reason || new Error("automation_task_cancelled");
     let exitCode = 0;
     try {
       await run(config.pythonCommand, [config.xhsDataCollectionRunnerPath,
@@ -136,31 +149,33 @@ export async function runXhsDataCollection(task, { config, run, adb, signal, cac
     signal?.removeEventListener("abort", onCancel);
     clearTimeout(forceStopTimer);
     await cancellationWrite;
-    // A killed Python process cannot execute its own finally. Restore only the
-    // selected phone's saved settings even on cancellation, using existing ADB.
-    const restorationErrors = [];
-    for (let index = 0; index < original.length; index++) {
-      const value = original[index];
-      if (value === "null" || !/^\d+$/.test(value)) continue;
-      const [scope, key] = settings[index];
-      try {
-        const current = String(await adb(task.adbSerial, ["shell", "settings", "get", scope, key], { timeoutMs: 8_000 })).trim();
-        if (current !== value) {
-          await adb(task.adbSerial, ["shell", "settings", "put", scope, key, value], { timeoutMs: 8_000 });
-          const restored = String(await adb(task.adbSerial, ["shell", "settings", "get", scope, key], { timeoutMs: 8_000 })).trim();
-          if (restored !== value) throw new Error(`xhs_data_setting_restore_unconfirmed:${scope}:${key}`);
-        }
-      } catch (error) { restorationErrors.push(error.message); }
-    }
-    await fs.unlink(outputPath).catch(() => {});
-    await fs.unlink(cancelPath).catch(() => {});
-    if (!restorationErrors.length && recoveryWritten) await fs.unlink(recoveryPath).catch(() => {});
-    if (restorationErrors.length && !executionError) {
-      throw Object.assign(new Error("xhs_data_settings_restore_failed"), { restorationErrors, settingsRecoveryPath: recoveryPath });
-    }
-    if (restorationErrors.length && executionError) {
-      executionError.restorationErrors = restorationErrors;
-      executionError.settingsRecoveryPath = recoveryPath;
+    if (recoveryWritten) {
+      // A killed Python process cannot execute its own finally. Restore only the
+      // selected phone's saved settings even on cancellation, using existing ADB.
+      const restorationErrors = [];
+      for (let index = 0; index < original.length; index++) {
+        const value = original[index];
+        if (value === "null" || !/^\d+$/.test(value)) continue;
+        const [scope, key] = settings[index];
+        try {
+          const current = String(await adb(task.adbSerial, ["shell", "settings", "get", scope, key], { timeoutMs: 8_000 })).trim();
+          if (current !== value) {
+            await adb(task.adbSerial, ["shell", "settings", "put", scope, key, value], { timeoutMs: 8_000 });
+            const restored = String(await adb(task.adbSerial, ["shell", "settings", "get", scope, key], { timeoutMs: 8_000 })).trim();
+            if (restored !== value) throw new Error(`xhs_data_setting_restore_unconfirmed:${scope}:${key}`);
+          }
+        } catch (error) { restorationErrors.push(error.message); }
+      }
+      await fs.unlink(outputPath).catch(() => {});
+      await fs.unlink(cancelPath).catch(() => {});
+      if (!restorationErrors.length) await fs.unlink(recoveryPath).catch(() => {});
+      if (restorationErrors.length && !executionError) {
+        throw Object.assign(new Error("xhs_data_settings_restore_failed"), { restorationErrors, settingsRecoveryPath: recoveryPath });
+      }
+      if (restorationErrors.length && executionError) {
+        executionError.restorationErrors = restorationErrors;
+        executionError.settingsRecoveryPath = recoveryPath;
+      }
     }
   }
 }

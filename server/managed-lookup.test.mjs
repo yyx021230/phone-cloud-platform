@@ -14,9 +14,9 @@ function fixture(){
   return {service,store,events,observations,unhealthy,configure,submit,advance:n=>clock+=n};
 }
 
-test('two clients share five slots fairly, FIFO and unknown execution retains reservations',async()=>{
+test('two clients share five slots fairly, newest first per client and unknown execution retains reservations',async()=>{
   const f=fixture();await f.configure();const a=[],b=[];for(let i=0;i<5;i++)a.push(await f.submit('a','a'+i));for(let i=0;i<5;i++)b.push(await f.submit('b','b'+i));await f.service.tick();
-  assert.deepEqual(f.events.map(e=>e.client),['a','b','a','b','a']);assert.deepEqual(f.events.filter(e=>e.client==='a').map(e=>e.id),a.slice(0,3));assert.deepEqual(f.events.filter(e=>e.client==='b').map(e=>e.id),b.slice(0,2));assert.equal(new Set(f.events.map(e=>e.device)).size,5);
+  assert.deepEqual(f.events.map(e=>e.client),['a','b','a','b','a']);assert.deepEqual(f.events.filter(e=>e.client==='a').map(e=>e.id),a.slice().reverse().slice(0,3));assert.deepEqual(f.events.filter(e=>e.client==='b').map(e=>e.id),b.slice().reverse().slice(0,2));assert.equal(new Set(f.events.map(e=>e.device)).size,5);
   for(const c of f.store.snapshot().channels)f.observations.set(c.deviceId,{unknown:true});await f.service.tick();assert.equal(f.events.length,5);assert.equal(f.service.admin().counts.executing,5);await f.service.close();
 });
 

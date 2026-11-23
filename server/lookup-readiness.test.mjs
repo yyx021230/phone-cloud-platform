@@ -101,9 +101,9 @@ test('five accepted requests use two ready phones; newly proved phones immediate
  s=f.store.snapshot();assert.equal(business().filter(r=>r.status==='running').length,3);assert.equal(business().filter(r=>r.status==='queued').length,2);
  const thirdBusiness=s.channels.find(c=>c.deviceId===third.deviceId);assert.equal(thirdBusiness.requestId,submitted[2].lookupId);
  await f.result(thirdBusiness,'先');assert.equal((await f.service.getAsyncResult(submitted[2].lookupId,'a')).name,'先');
- assert.equal((await f.service.getAsyncResult(submitted[0].lookupId,'a')).status,'processing');
- assert.equal((await f.service.getAsyncResult(submitted[1].lookupId,'a')).status,'processing');
- assert.equal(f.store.snapshot().channels.find(c=>c.deviceId===third.deviceId).requestId,submitted[3].lookupId);
+ assert.equal((await f.service.getAsyncResult(submitted[4].lookupId,'a')).status,'processing');
+ assert.equal((await f.service.getAsyncResult(submitted[3].lookupId,'a')).status,'processing');
+ assert.equal(f.store.snapshot().channels.find(c=>c.deviceId===third.deviceId).requestId,submitted[1].lookupId);
 });
 
 test('parallel admission is capped at five canonical unfinished jobs, with dedup before the cap',async()=>{
@@ -115,7 +115,7 @@ test('parallel admission is capped at five canonical unfinished jobs, with dedup
  assert.equal((await f.submit('race-five-0','13900000200')).lookupId,accepted[0].lookupId);
  assert.equal((await f.submit('new-timeout-key','13900000200')).lookupId,accepted[0].lookupId);
  assert.equal(f.store.snapshot().requests.filter(r=>r.purpose!=='readiness_probe').length,5);
- const c=f.store.snapshot().channels.find(c=>c.requestId===accepted[0].lookupId);await f.result(c,'完成');
+ const c=f.store.snapshot().channels.find(c=>c.requestId===accepted[4].lookupId);await f.result(c,'完成');
  const next=await f.submit('race-five-5','13900000205');assert.ok(next.lookupId);
  await assert.rejects(f.submit('still-at-cap','13900000206'),{statusCode:429,message:'lookup_inflight_limit'});
 });
@@ -124,12 +124,12 @@ test('human, recovery and unknown requests retain their slot without blocking qu
  for(const observation of [{human:true},{recovery:true},{unknown:true}]){
   const f=fixture();await f.configure([51,52]);await f.service.configure({preparedClientInflightLimit:5},'test');await f.twoReady();
   const rows=await Promise.all(Array.from({length:5},(_,i)=>f.submit('held-slot-'+i,'1390000030'+i)));await f.service.tick();
-  let channels=f.store.snapshot().channels;const blocked=channels.find(c=>c.requestId===rows[0].lookupId),healthy=channels.find(c=>c.requestId===rows[1].lookupId);
+  let channels=f.store.snapshot().channels;const blocked=channels.find(c=>c.requestId===rows[4].lookupId),healthy=channels.find(c=>c.requestId===rows[3].lookupId);
   f.obs.set(blocked.deviceId,observation);await f.service.tick();await assert.rejects(f.submit('blocked-still-counts','13900000309'),{statusCode:429,message:'lookup_inflight_limit'});await f.result(healthy,'正常');
-  assert.equal((await f.service.getAsyncResult(rows[1].lookupId,'a')).name,'正常');
+  assert.equal((await f.service.getAsyncResult(rows[3].lookupId,'a')).name,'正常');
   assert.equal(f.store.snapshot().channels.find(c=>c.deviceId===healthy.deviceId).requestId,rows[2].lookupId);
-  assert.equal((await f.submit('held-retry-new-key','13900000300')).lookupId,rows[0].lookupId);
-  assert.equal(f.store.snapshot().channels.find(c=>c.deviceId===blocked.deviceId).requestId,rows[0].lookupId);
+  assert.equal((await f.submit('held-retry-new-key','13900000304')).lookupId,rows[4].lookupId);
+  assert.equal(f.store.snapshot().channels.find(c=>c.deviceId===blocked.deviceId).requestId,rows[4].lookupId);
  }
 });
 
@@ -141,11 +141,11 @@ test('twenty canonical jobs queue on two proven phones, refill to five, and fini
  await f.service.tick();const business=()=>f.store.snapshot().requests.filter(r=>r.purpose!=='readiness_probe');
  assert.equal(business().filter(r=>r.status==='running').length,2);assert.equal(business().filter(r=>r.status==='queued').length,18);
  f.advance(121000);assert.equal((await f.submit('changed-key-after-timeout','13900000000')).lookupId,accepted[0].lookupId);
- assert.equal(f.events.filter(e=>e.kind==='query'&&e.id===accepted[0].lookupId).length,1);
+ assert.equal(f.events.filter(e=>e.kind==='query'&&e.id===accepted[0].lookupId).length,0);
  for(const c of f.store.snapshot().channels.filter(c=>!ready.some(r=>r.deviceId===c.deviceId))){await f.readyStart(c);await f.result(c);assert.ok(f.service.admin().counts.executing<=5);}
  assert.equal(business().filter(r=>r.status==='running').length,5);assert.equal(business().filter(r=>r.status==='queued').length,15);
- const c=f.store.snapshot().channels.find(c=>c.requestId===accepted[2].lookupId);await f.result(c,'先完成');
- assert.equal((await f.service.getAsyncResult(accepted[2].lookupId,'a')).name,'先完成');assert.equal((await f.service.getAsyncResult(accepted[0].lookupId,'a')).status,'processing');
+ const c=f.store.snapshot().channels.find(c=>c.requestId===accepted[17].lookupId);await f.result(c,'先完成');
+ assert.equal((await f.service.getAsyncResult(accepted[17].lookupId,'a')).name,'先完成');assert.equal((await f.service.getAsyncResult(accepted[19].lookupId,'a')).status,'processing');
  await f.submit('replacement-job-20','13900000020');
  let guard=0;while(business().some(r=>!r.completedAt)&&guard++<25){const channel=f.store.snapshot().channels.find(c=>c.requestId&&business().some(r=>r.lookupId===c.requestId));assert.ok(channel);await f.result(channel);assert.ok(f.service.admin().counts.executing<=5);}
  assert.equal(business().length,21);assert.ok(business().every(r=>r.status==='succeeded'));
@@ -154,11 +154,11 @@ test('twenty canonical jobs queue on two proven phones, refill to five, and fini
 
 test('lowering admission window preserves accepted jobs, dedup, and one blocked phone while others drain',async()=>{
  const f=fixture();await f.configure([51,52]);await f.twoReady();const rows=await Promise.all(Array.from({length:20},(_,i)=>f.submit('lower-cap-'+i,'1370000'+String(i).padStart(4,'0'))));await f.service.tick();
- const blocked=f.store.snapshot().channels.find(c=>c.requestId===rows[0].lookupId);f.obs.set(blocked.deviceId,{human:true});await f.service.tick();
+ const blocked=f.store.snapshot().channels.find(c=>c.requestId===rows[19].lookupId);f.obs.set(blocked.deviceId,{human:true});await f.service.tick();
  await f.service.configure({preparedClientInflightLimit:10},'test');assert.equal(f.store.snapshot().requests.filter(r=>r.purpose!=='readiness_probe').length,20);
- assert.equal((await f.submit('lowered-cap-replay','13700000000')).lookupId,rows[0].lookupId);await assert.rejects(f.submit('lowered-cap-new','13600000000'),/lookup_inflight_limit/);
- const healthy=f.store.snapshot().channels.find(c=>c.deviceId!==blocked.deviceId);await f.result(healthy,'好');assert.equal(f.store.snapshot().channels.find(c=>c.deviceId===healthy.deviceId).requestId,rows[2].lookupId);
- assert.equal((await f.service.getAsyncResult(rows[0].lookupId,'a')).status,'processing');assert.equal(f.events.filter(e=>e.kind==='query'&&e.id===rows[0].lookupId).length,1);
+ assert.equal((await f.submit('lowered-cap-replay','13700000019')).lookupId,rows[19].lookupId);await assert.rejects(f.submit('lowered-cap-new','13600000000'),/lookup_inflight_limit/);
+ const healthy=f.store.snapshot().channels.find(c=>c.deviceId!==blocked.deviceId);await f.result(healthy,'好');assert.equal(f.store.snapshot().channels.find(c=>c.deviceId===healthy.deviceId).requestId,rows[17].lookupId);
+ assert.equal((await f.service.getAsyncResult(rows[19].lookupId,'a')).status,'processing');assert.equal(f.events.filter(e=>e.kind==='query'&&e.id===rows[19].lookupId).length,1);
 });
 
 test('admission limit validates independently from phone concurrency and survives coordinator recreation',async()=>{
@@ -202,7 +202,7 @@ test('three retained humans do not block queued business on healthy phones and d
  assert.equal(f.service.admin().counts.waitingHuman,3);const starts=f.events.filter(e=>e.kind==='start').length;
  const rows=await Promise.all(Array.from({length:5},(_,i)=>f.submit('human-cap-business-'+i,'1390000200'+i)));await f.service.tick();
  assert.equal(f.store.snapshot().requests.filter(r=>rows.some(x=>x.lookupId===r.lookupId)&&r.status==='running').length,2);
- const c=f.store.snapshot().channels.find(c=>c.requestId===rows[0].lookupId);await f.result(c);assert.equal(f.store.snapshot().channels.find(x=>x.deviceId===c.deviceId).requestId,rows[2].lookupId);
+ const c=f.store.snapshot().channels.find(c=>c.requestId===rows[4].lookupId);await f.result(c);assert.equal(f.store.snapshot().channels.find(x=>x.deviceId===c.deviceId).requestId,rows[2].lookupId);
  assert.equal(f.events.filter(e=>e.kind==='start').length,starts);assert.equal(f.service.admin().counts.waitingHuman,3);
 });
 test('manual recovery gets exactly one priority dispatch, then normal fairness',async()=>{
@@ -278,7 +278,7 @@ test('idle refresh preserves accepted queued IDs and rejects late results from p
  for(const c of fresh){f.obs.set(c.deviceId,{busy:true,result:{resultId:old.find(x=>x.deviceId===c.deviceId).queryId,status:'succeeded',name:'stale'}});}await f.service.tick();assert.equal((await f.prepare()).readyCount,0);
  for(const c of fresh)await f.result(c);assert.equal(f.store.snapshot().requests.filter(r=>rows.some(x=>x.lookupId===r.lookupId)&&r.status==='running').length,2);
  assert.equal((await f.submit('timeout-different-key','13900007000')).lookupId,rows[0].lookupId);
- assert.equal(f.events.filter(e=>e.kind==='query'&&e.id===rows[0].lookupId).length,1);assert.equal(f.events.filter(e=>e.kind==='start').length,2);
+ assert.equal(f.events.filter(e=>e.kind==='query'&&e.id===rows[0].lookupId).length,0);assert.equal(f.events.filter(e=>e.kind==='query'&&e.id===rows[4].lookupId).length,1);assert.equal(f.events.filter(e=>e.kind==='start').length,2);
 });
 test('in-flight business is not interrupted at five minutes and successful completion resets freshness',async()=>{
  const f=fixture();await f.configure([51,52]);await f.twoReady();const r=await f.submit();await f.service.tick();const c=f.store.snapshot().channels.find(c=>c.requestId===r.lookupId);
@@ -396,7 +396,8 @@ test('zero capacity rejection is atomic, creates no aliases or tasks, and one fr
  const p=await f.prepare();assert.equal(p.ready,true);assert.equal(p.acceptingRequests,false);assert.equal(p.retryAfterSeconds,30);
  const result=await f.service.getAsyncResult(existing.lookupId,'a');assert.equal(result.status,'queued');assert.equal(result.code,'lookup_no_available_device');assert.equal('name' in result,false);
  f.advance(121000);assert.equal((await f.submit('duplicate-new-key','13900008801')).lookupId,existing.lookupId);
- f.offline.delete('d51');assert.equal((await f.prepare()).acceptingRequests,true);const fresh=await f.submit('recovered-one','13900008802');assert.ok(fresh.lookupId);await f.service.tick();assert.ok(f.events.some(e=>e.kind==='query'&&e.id===existing.lookupId));
+ f.offline.delete('d51');assert.equal((await f.prepare()).acceptingRequests,true);const fresh=await f.submit('recovered-one','13900008802');assert.ok(fresh.lookupId);await f.service.tick();assert.ok(f.events.some(e=>e.kind==='query'&&e.id===fresh.lookupId));
+ await f.result(f.store.snapshot().channels.find(c=>c.requestId===fresh.lookupId));assert.ok(f.events.some(e=>e.kind==='query'&&e.id===existing.lookupId));
 });
 test('busy proven phones still accept queue; exhausted, login and human states pause only new work',async()=>{
  for(const mode of ['human','exhausted','accountOffline','unknown']){
@@ -423,7 +424,7 @@ test('grow from two to eight while a round is active; new inventory phones join 
  // Existing queries finish naturally; no new physical work above the lowered cap.
  for(const c of executing)await f.result(c,'名');for(let i=0;i<12;i++)await f.service.tick();
  assert.ok(f.service.admin().counts.executing<=2);assert.ok(f.store.snapshot().channels.length<=2);
- assert.equal(f.events.filter(e=>e.kind==='query'&&ids.slice(0,8).includes(e.id)).length,8);
+ assert.equal(f.events.filter(e=>e.kind==='query'&&ids.slice(-8).includes(e.id)).length,8);
  assert.equal((await f.prepare()).ready,true);f.restart();assert.equal(f.service.admin().config.concurrency,2);
 });
 test('busy whitelist changes and stale config cannot interrupt a physical task; idle outside original list can be added',async()=>{

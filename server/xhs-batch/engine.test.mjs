@@ -41,19 +41,19 @@ test("five physical phones maximum, two slots serial, complete zero is real data
 test("busy phone waits, then dispatches when idle; deadline skips without a POST", async () => {
   const f = fixture(2); f.devices[0].busy = true;
   await f.engine.create("test", "manual-001"); await f.engine.tick(); assert.equal(f.posts.length, 0);
-  f.devices[0].busy = false; await f.engine.tick(); assert.equal(f.posts.length, 1);
+  f.devices[0].busy = false; f.advance(120_000); await f.engine.tick(); assert.equal(f.posts.length, 1);
   f.finish(); f.advance(5 * 3600_000); await f.engine.tick();
   const [run] = await f.store.runs(); assert.equal(run.items[1].status, "skipped"); assert.equal(f.posts.length, 1);
 });
 
-test("only exact bound slot/ID is dispatched; offline and changed bindings are skipped", async () => {
+test("only exact bound slot/ID is dispatched; offline waits and changed bindings are skipped", async () => {
   const f = fixture(6);
   f.devices[0].xhsAccounts[0].xhsId = "changed";
   f.devices[1].xhsAccounts = []; f.devices[2].adbOnline = false;
   const run = await f.engine.create("test", "manual-001"); await f.engine.tick();
   const result = await f.engine.results("test", run.runId);
   assert.equal(f.posts.length, 1); assert.equal(result.items[0].reason, "binding_changed_or_missing");
-  assert.equal(result.items[4].reason, "device_offline");
+  assert.equal(result.items[4].reason, "device_offline"); assert.equal(result.items[4].status, "queued");
 });
 
 test("unknown POST never replayed after restart and blocks the other slot and next batch", async () => {
@@ -109,7 +109,7 @@ test("known-job polling outage never frees concurrency or resubmits", async () =
 test("busy 409 is safe to retry; 500 outcome stays unknown", async () => {
   const f = fixture(2); let calls = 0;
   f.platform.submit = async () => { calls++; throw Object.assign(new Error(calls === 1 ? "device_busy" : "internal_error"), { status: calls === 1 ? 409 : 500 }); };
-  const run = await f.engine.create("test", "manual-001"); await f.engine.tick(); await f.engine.tick();
+  const run = await f.engine.create("test", "manual-001"); await f.engine.tick(); f.advance(120_000); await f.engine.tick();
   const result = await f.engine.results("test", run.runId); assert.equal(calls, 2); assert.equal(result.status, "needs_attention");
 });
 
@@ -218,9 +218,9 @@ test("accepted but unstarted busy task waits across restart, then uses a new att
   assert.equal(result.items[0].data, null);
   const oldRef = f.jobs.get("j1").clientRequestId;
   await f.makeEngine().tick(); assert.equal(f.posts.filter(d => d === "d0").length, 1);
-  f.advance(30_000); f.devices[0].screenControlBusy = true;
+  f.advance(120_000); f.devices[0].screenControlBusy = true;
   await f.makeEngine().tick(); assert.equal(f.posts.filter(d => d === "d0").length, 1);
-  f.devices[0].screenControlBusy = false; await f.makeEngine().tick();
+  f.devices[0].screenControlBusy = false; f.advance(120_000); await f.makeEngine().tick();
   assert.equal(f.posts.filter(d => d === "d0").length, 2);
   assert.notEqual(f.jobs.get("j3").clientRequestId, oldRef);
   assert.equal(f.jobs.get("j3").xhsAppSlot, "app1");
@@ -256,14 +256,14 @@ for (const [label, mutate] of [
     await f.engine.tick(); const job = f.jobs.get("j1"); defer(job); mutate(job);
     await f.engine.tick(); f.advance(60_000); await f.makeEngine().tick();
     assert.equal(f.posts.length, 1);
-    assert.equal((await f.engine.results("test", run.runId)).items[0].status, "failed");
+    assert.equal((await f.engine.results("test", run.runId)).items[0].status, label === "wrong attempt reference" ? "unknown" : "failed");
   });
 }
 
 test("lost response on a retried attempt reconciles only that attempt and never POSTs twice", async () => {
   const f = fixture(1), run = await f.engine.create("test", "busy-retry-unknown");
   await f.engine.tick(); defer(f.jobs.get("j1")); await f.engine.tick();
-  f.advance(30_000); const submit = f.platform.submit;
+  f.advance(120_000); const submit = f.platform.submit;
   f.platform.submit = async item => { await submit(item); throw new Error("lost"); };
   f.platform.submission = async ref => [...f.jobs.values()].find(j => j.clientRequestId === ref);
   await f.engine.tick(); await f.makeEngine().tick();
@@ -295,7 +295,7 @@ test("failure to persist the deferral never dispatches a new attempt", async () 
     return set(key, value);
   };
   await assert.rejects(f.engine.tick(), /write failed/); assert.equal(f.posts.length, 1);
-  f.store.set = set; await f.makeEngine().tick(); f.advance(30_000); await f.makeEngine().tick();
+  f.store.set = set; await f.makeEngine().tick(); f.advance(120_000); await f.makeEngine().tick();
   assert.equal(f.posts.length, 2);
   assert.equal((await f.engine.results("test", run.runId)).items[0].deferredAttempts.length, 1);
 });

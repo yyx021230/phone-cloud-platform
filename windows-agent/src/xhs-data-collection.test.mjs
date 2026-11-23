@@ -124,7 +124,7 @@ test("cancellation writes a cooperative marker before force-killing the Python r
   assert.equal(markerSeen, true);
 });
 
-test("a lost transport retains the exact original settings and blocks a new baseline on that phone", async (t) => {
+test("an old interrupted task preserves its journal and the next daily task still collects", async (t) => {
   const primary = new Error("transport_disconnected");
   const h = await harness(t, async () => {});
   // The dependency wrapper remains the same object during execution.
@@ -146,8 +146,37 @@ test("a lost transport retains the exact original settings and blocks a new base
   });
   const recovery = JSON.parse(await fs.readFile(primary.settingsRecoveryPath, "utf8"));
   assert.deepEqual(recovery.settings.map((item) => item.original), ["60000", "1"]);
+  const oldBytes = await fs.readFile(primary.settingsRecoveryPath);
   h.dependencies.adb = originalAdb;
-  await assert.rejects(runXhsDataCollection({ ...task, taskId: "next-task" }, h.dependencies), /settings_recovery_pending/);
+  let collected = false;
+  h.dependencies.run = async (_command, args) => {
+    collected = true;
+    const names = await fs.readdir(path.dirname(h.outputPath));
+    assert.equal(names.filter(name => name.endsWith(".settings.json")).length, 2);
+    await fs.writeFile(args.at(-1), JSON.stringify(snapshot()));
+  };
+  const next = { ...task, taskId: "next-task", payload: { ...task.payload, automationJobId: "job-2" } };
+  assert.equal((await runXhsDataCollection(next, h.dependencies)).collection.complete, true);
+  assert.equal(collected, true);
+  assert.deepEqual(await fs.readFile(primary.settingsRecoveryPath), oldBytes);
+  assert.deepEqual(await fs.readdir(path.dirname(h.outputPath)), [path.basename(primary.settingsRecoveryPath)]);
+});
+
+test("an overlapping delivery of the exact same task cannot replace its journal or output", async (t) => {
+  const h = await harness(t, async (args) => {
+    const folder = path.dirname(h.outputPath);
+    const journal = (await fs.readdir(folder)).find(name => name.endsWith(".settings.json"));
+    const journalPath = path.join(folder, journal);
+    const before = await fs.readFile(journalPath);
+    await fs.writeFile(args.at(-1), JSON.stringify(snapshot()));
+    const output = await fs.readFile(args.at(-1));
+    const duplicate = { ...h.dependencies, run: () => assert.fail("duplicate collector started") };
+    await assert.rejects(runXhsDataCollection(task, duplicate), /xhs_data_duplicate_current_task/);
+    assert.deepEqual(await fs.readFile(journalPath), before);
+    assert.deepEqual(await fs.readFile(args.at(-1)), output);
+    assert.equal(h.commands.filter(command => command[2] === "put").length, 0);
+  });
+  assert.equal((await runXhsDataCollection(task, h.dependencies)).collection.complete, true);
 });
 
 test("successful restoration removes the pre-execution settings ledger", async (t) => {
