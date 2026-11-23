@@ -1,0 +1,5 @@
+99dc5c51c867f485044ac3de11c61d3bee3636628c12b08537aa75fa469a1df5  lookup-candidate.tar.gz
+3b16f3e96e3780d1bb3ed7f25a00399f7ad90278ebcc2bf9b0403019fe388148  xhs-candidate.tar.gz
+276d7cbc98d03d0ec3cdaa9bdae36e88ad44f7a743834202254ac73a21726838  lookup-rollback.tar.gz
+5c9ee967ac511e8a1ff2c659ccc16f7aa508e63bf20dca9448b14f372b3a15d1  xhs-batch-rollback.tar.gz
+64030921b8a5b5c8cbf9cfcacc8b65209813484ecdda0b71b8cfee16b3653126  xhs-agent-rollback.tar.gz

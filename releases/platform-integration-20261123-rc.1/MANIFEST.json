@@ -1,0 +1,56 @@
+{
+  "version": "platform-integration-20261123-rc.1",
+  "status": "local-candidate",
+  "deployed": false,
+  "activationAuthorized": false,
+  "repositoryBase": "693cbee36316efeef906fb154127c16bee47dd3c",
+  "integratedRuntimeCommit": "2271b6f4677742d9ef2312958ac5732f52895412",
+  "observedRuntimeAtUtc": "2026-11-23T08:32:53Z",
+  "payload": [
+    {
+      "wave": "lookup",
+      "component": "main-platform",
+      "path": "server/managed-lookup.mjs",
+      "source": "439f80d9e20188703200323d344960fae85d0d96",
+      "productionBaseSha256": "a4b6616842d91b3768c03aa44d4b86a4a1c4d3a1e237cd1be4901c75bf3a5222",
+      "candidateSha256": "ef8dedb5b91c743cd5a4da091ee4cabe3c870e6212d8e63347235861a9221763",
+      "rollbackGitRef": "693cbee36316efeef906fb154127c16bee47dd3c"
+    },
+    {
+      "wave": "xhs",
+      "component": "xhs-batch",
+      "path": "server/xhs-batch/engine.mjs",
+      "source": "ee9010190d5562b0a830c4fae1bf573a32bcaf7d",
+      "productionBaseSha256": "1707ed93059ffc371a35211f5bfa0602434290de21521ea096e1b2623a10e255",
+      "candidateSha256": "6bb7db2ef49d9f9c2f9098bbc7005a3015090280e511c9923a5c46aa4f6419b0",
+      "rollbackGitRef": "b0648bde46ba9e4f991947f136855e695a4e5577"
+    },
+    {
+      "wave": "xhs",
+      "component": "windows-agent",
+      "path": "windows-agent/src/xhs-data-collection.mjs",
+      "source": "861631e29649eb71bad24154344ae8af5dc7c04e:releases/xhs-current-state-20261123-rc.1/files/xhs-data-collection.mjs",
+      "productionBaseSha256": "e1c6812a079ff078492797fb5d928b731675cf68ef20f87e93ad768733c79ffe",
+      "candidateSha256": "886d0cdd9675a21efcb0e146a62ae33cc8190808e9aed071d2ed07936b0c4b09",
+      "rollbackGitRef": "693cbee36316efeef906fb154127c16bee47dd3c"
+    }
+  ],
+  "sourceSyncOnly": {
+    "wecom": {
+      "source": "1958e6b441da3e68dbc19d18f2f8270daa1c782c",
+      "checkedActiveHelpers": {
+        "wecom_failure_evidence.py": "a1444cf0838a841d5bed31fb706bc5fa7511157a29326f4e1f98706874e666d4",
+        "wecom_invite_preview.py": "4a9d8c3904210a9b53969ea8da2cbc7040756c93b11f15bf57723d0ac8fbd188",
+        "wecom_remark_preview.py": "71c47f2aa3878d56c3c932bb6e743af8f813071c6d3f6cc0bce195db87f578f4"
+      },
+      "checkedEntryWithOverlayLoader": "154c10b0b6d5c1841d3ca2ba8008c9d82eaddc3fa0945c52f29ae8c342ca07fd"
+    },
+    "xhsNotifier": {
+      "deploymentReceipt": "da56d41c6db67c59aae9d952ff718c40d98daf83",
+      "receiptRuntimeSha256": "73ea061141f86cadb08aa5e25efa7e96e0f5f5e2aff28be9eac4d10e1267d8d9",
+      "currentRuntimeRechecked": false
+    }
+  },
+  "databaseMigration": false,
+  "mediaOrAdbChange": false
+}
