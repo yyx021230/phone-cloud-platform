@@ -1,0 +1,155 @@
+{
+  "version": "platform-integration-20261123-rc.2",
+  "status": "local-integrated-candidate",
+  "deployed": false,
+  "activationAuthorized": false,
+  "baseCandidate": "platform-integration-20261123-rc.1",
+  "baseCommit": "d356820881b529b89284a1118841cc9ee6f41c7d",
+  "integratedRuntimeCommit": "fa639fa20d6b627e868242bd5514fca7c1ef063e",
+  "integrates": [
+    "wecom-live-allowlist-20261123-rc.1",
+    "wecom-admin-console-20261123-rc.1"
+  ],
+  "inheritedManifest": "../platform-integration-20261123-rc.1/MANIFEST.json",
+  "sourcePatch": {
+    "name": "wecom-source-rc.2.patch",
+    "sha256": "674081da3b755d5218eccc02a059852614bfbeb94fde2eb25b56af61092c65f4",
+    "verifiedOn": "rc.1 Git source only",
+    "productionInstallable": false
+  },
+  "productionReadOnlyDate": "2026-11-23",
+  "existingWecomLoaderVariantSha256": "13b1de171a67275ac0527bbd56d2eca6389b505607d0988dc338643518059761",
+  "payload": [
+    {
+      "component": "main",
+      "path": "public/app.js",
+      "sourceSha256": "2982b44d457a5cb0b8874ceba10726524740505e7997c99e849919941d9d91e0",
+      "gitBaseSha256": "bba630c10b62c47c3931d7d326a6b72582fbeb6b84cde56fd561b3b3b80c756d",
+      "observedProductionSha256": "a0c032df0fa9c5802a39495bdfa08e89d7adda4a142e82bd860c6774f7ada79d",
+      "productionPreparation": "preserve live differences; rebase and retest before activation"
+    },
+    {
+      "component": "main",
+      "path": "public/index.html",
+      "sourceSha256": "4d47081a46f389fe5747d687a2fe659d812fc034a701f5d76c92a5c0444930fa",
+      "gitBaseSha256": "53665bca7228c23aa9892378cef8c1c54249bb73e4564418fe57d1739b609e42",
+      "observedProductionSha256": "d53d78e4e7900a656186848e4dcbd9769e95e42f4e77c1a3e8b49782c2ed1ca1",
+      "productionPreparation": "preserve live differences; rebase and retest before activation"
+    },
+    {
+      "component": "main",
+      "path": "public/wecom-admin.css",
+      "sourceSha256": "a77077fe3e14a84f66a33ccfe7b91762834e3a5c9d9bec73b9be858b19ecf1fb",
+      "gitBaseSha256": null,
+      "observedProductionSha256": null,
+      "productionPreparation": "confirm new path does not replace a live file"
+    },
+    {
+      "component": "main",
+      "path": "public/wecom-admin.js",
+      "sourceSha256": "9b3b5292d5a592883e936ee69351c3a6d96c1c8aabbabdf443808cef880b4b64",
+      "gitBaseSha256": null,
+      "observedProductionSha256": null,
+      "productionPreparation": "confirm new path does not replace a live file"
+    },
+    {
+      "component": "main",
+      "path": "public/wecom-automation-ui.js",
+      "sourceSha256": "333de976a400b3237dddb0dd06fedb920dae8cc0545feae6b5d6b5a9ea75aae8",
+      "gitBaseSha256": "7ab09d2825f6852a567e0d468a870c2e86bcf6a78654eb320142ec71ca612529",
+      "observedProductionSha256": "8e5c7a7e8979d5550d56aac47eeec6cbd553ca6fad15ec66db5622473ecf02c0",
+      "productionPreparation": "preserve live differences; rebase and retest before activation"
+    },
+    {
+      "component": "main",
+      "path": "server/index.mjs",
+      "sourceSha256": "92202fd35262cfefabb60eaf773bc77147b60442c72038fdeb360c0908f560dd",
+      "gitBaseSha256": "9ac390d5173c00be9adfe55081bdedba23568394fcb31b939cc8ef4818446dc8",
+      "observedProductionSha256": "9ac390d5173c00be9adfe55081bdedba23568394fcb31b939cc8ef4818446dc8",
+      "productionPreparation": "recheck exact runtime and startup bytes"
+    },
+    {
+      "component": "main",
+      "path": "server/wecom-admin.mjs",
+      "sourceSha256": "2f41d4c7c964aabc39055dbddc78f38d083b74bdb9b23be1b92835c7f9a6b992",
+      "gitBaseSha256": null,
+      "observedProductionSha256": null,
+      "productionPreparation": "confirm new path does not replace a live file"
+    },
+    {
+      "component": "main",
+      "path": "server/wecom-device-bindings.mjs",
+      "sourceSha256": "b89a7241400e8fc1d11a351fd0fef669946f88aa5c9c3aa12cb39dcf57a91cef",
+      "gitBaseSha256": null,
+      "observedProductionSha256": null,
+      "productionPreparation": "confirm new path does not replace a live file"
+    },
+    {
+      "component": "main",
+      "path": "server/wecom-preview.mjs",
+      "sourceSha256": "eecaa50f0d6663669442eca2127e477a98e0e3d5512a125bc9630b53b3702aad",
+      "gitBaseSha256": "e612cce5158a9d533e843a10fc50f918cb6e98590fe6f121042212f1bcdd629e",
+      "observedProductionSha256": "e612cce5158a9d533e843a10fc50f918cb6e98590fe6f121042212f1bcdd629e",
+      "productionPreparation": "recheck exact runtime and startup bytes"
+    },
+    {
+      "component": "cps",
+      "path": "server/cps-wecom/platform.mjs",
+      "sourceSha256": "c27c28370733f7724277b64a409776e9e15590bfbfa389527853c9d0c83a65d8",
+      "gitBaseSha256": "7d0ca18b4a196d15e44b993025b73e402a9ea48b875d9967e9b75dd682e480a7",
+      "observedProductionSha256": "7d0ca18b4a196d15e44b993025b73e402a9ea48b875d9967e9b75dd682e480a7",
+      "productionPreparation": "recheck exact runtime and startup bytes"
+    },
+    {
+      "component": "cps",
+      "path": "server/cps-wecom/service.mjs",
+      "sourceSha256": "a1a891b4772071fdb3107a50938c2ac702f37fa53fc997f1a8fda6f4e1f0936d",
+      "gitBaseSha256": "e9b02f6f3f6e63f5bb044ba4e8f0dbd190c0e3e7f4fdce52a5f8bde4eae74816",
+      "observedProductionSha256": "e9b02f6f3f6e63f5bb044ba4e8f0dbd190c0e3e7f4fdce52a5f8bde4eae74816",
+      "productionPreparation": "recheck exact runtime and startup bytes"
+    },
+    {
+      "component": "agent",
+      "path": "windows-agent/scripts/wecom_platform_preview.py",
+      "sourceSha256": "0dcea7d06a2af11129fe1ae52785fa2fb7d1cc47781e7d9a37b4dd471dc3a3db",
+      "gitBaseSha256": "c8ff847394c148357edbe83d1fed79967437167bba9110485903e91be39b1ef3",
+      "observedProductionSha256": "154c10b0b6d5c1841d3ca2ba8008c9d82eaddc3fa0945c52f29ae8c342ca07fd",
+      "productionPreparation": "preserve live differences; rebase and retest before activation"
+    },
+    {
+      "component": "agent",
+      "path": "windows-agent/src/index.mjs",
+      "sourceSha256": "958297d53fdf04d09b43c2d8e56bcbac95400eaed6f30481146469f825d7e980",
+      "gitBaseSha256": "156b004782d45e677c97ad658999a543b7b3e6d6d192c2a45b9c97f829851ceb",
+      "observedProductionSha256": "ba6b01a195b033f10f2192a983ca34b16ebe8ced93dfbe21b75fd476a0bc1032",
+      "productionPreparation": "preserve live differences; rebase and retest before activation"
+    },
+    {
+      "component": "agent",
+      "path": "windows-agent/src/wecom-preview-task.mjs",
+      "sourceSha256": "1061fda5f4020514ca47d37738742a3dc0a56ab60cc12163604680a1988e871a",
+      "gitBaseSha256": "7ef00c42bdf24f76e6a8da6079d68a45d416f93e19142a67a6486ad7cb1e3ea9",
+      "observedProductionSha256": "7ef00c42bdf24f76e6a8da6079d68a45d416f93e19142a67a6486ad7cb1e3ea9",
+      "productionPreparation": "recheck exact runtime and startup bytes"
+    }
+  ],
+  "verified": {
+    "rootSyntax": "pass",
+    "node": {
+      "passed": 2476,
+      "defaultOptionalPostgresSkips": 6
+    },
+    "agentNode": 696,
+    "agentPython": 1926,
+    "isolatedPostgres": 106,
+    "localPlatformSmoke": "pass",
+    "localChrome": [
+      1440,
+      390
+    ],
+    "media": "repository-only"
+  },
+  "noDatabaseMigration": true,
+  "noFrozenScreenOrAdbChanges": true,
+  "realTasksSubmitted": 0
+}
