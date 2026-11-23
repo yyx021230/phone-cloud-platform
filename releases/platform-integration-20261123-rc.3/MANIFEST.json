@@ -1,0 +1,67 @@
+{
+  "version": "platform-integration-20261123-rc.3",
+  "status": "local-candidate-production-paused",
+  "deployed": false,
+  "activationAuthorized": false,
+  "baseCandidate": "platform-integration-20261123-rc.2",
+  "baseCommit": "48a623a5904686801966ccd435fcec4c2a48e9a2",
+  "runtimeCommit": "802fe96c49899b8d4048ff1e68890e18a4a24314",
+  "addedCandidate": {
+    "tag": "wecom-cps-phone-lead-remark-20261123-rc.1",
+    "commit": "f2235e3625c243c8d4ffbcd72e25300058303fe6",
+    "sourceCommit": "e53f404052b74a7abe3810a58c46f751eebb8099"
+  },
+  "changedSinceRc2": {
+    "cps": [
+      "server/cps-wecom/domain.mjs",
+      "server/cps-wecom/platform.mjs",
+      "server/cps-wecom/service.mjs"
+    ],
+    "mainStatic": [
+      "public/cps-wecom-integration-api.md"
+    ]
+  },
+  "admission": {
+    "remarkFormat": "phone_lead_id",
+    "maxNewLeadIdDigits": 8,
+    "overLengthCode": 2003,
+    "legacyAcceptedLeadsPreserved": true,
+    "callbackLeadIdUnchanged": true
+  },
+  "inheritedPlan": "../platform-integration-20261123-rc.2/MANIFEST.json",
+  "sourcePatch": {
+    "name": "wecom-source-rc.3.patch",
+    "sha256": "3c2764de908cdc92680494cae3bb979c4faef7395d9458588ce0fc399c1289e1",
+    "verifiedOn": "rc.1 Git source only",
+    "productionInstallable": false,
+    "payloadSha256": {
+      "public/app.js": "2982b44d457a5cb0b8874ceba10726524740505e7997c99e849919941d9d91e0",
+      "public/index.html": "4d47081a46f389fe5747d687a2fe659d812fc034a701f5d76c92a5c0444930fa",
+      "public/wecom-admin.css": "a77077fe3e14a84f66a33ccfe7b91762834e3a5c9d9bec73b9be858b19ecf1fb",
+      "public/wecom-admin.js": "9b3b5292d5a592883e936ee69351c3a6d96c1c8aabbabdf443808cef880b4b64",
+      "public/wecom-automation-ui.js": "333de976a400b3237dddb0dd06fedb920dae8cc0545feae6b5d6b5a9ea75aae8",
+      "server/index.mjs": "92202fd35262cfefabb60eaf773bc77147b60442c72038fdeb360c0908f560dd",
+      "server/wecom-admin.mjs": "2f41d4c7c964aabc39055dbddc78f38d083b74bdb9b23be1b92835c7f9a6b992",
+      "server/wecom-device-bindings.mjs": "b89a7241400e8fc1d11a351fd0fef669946f88aa5c9c3aa12cb39dcf57a91cef",
+      "server/wecom-preview.mjs": "eecaa50f0d6663669442eca2127e477a98e0e3d5512a125bc9630b53b3702aad",
+      "server/cps-wecom/platform.mjs": "aa52c2c9435862155b97337322d6dbeaa6d0cc737dfc5c5ef1f03ab7af2995eb",
+      "server/cps-wecom/service.mjs": "db0e12ac90380cc3e5fe349ed63eb2cafc733427b0d7787ce09568b2da1b768a",
+      "windows-agent/scripts/wecom_platform_preview.py": "0dcea7d06a2af11129fe1ae52785fa2fb7d1cc47781e7d9a37b4dd471dc3a3db",
+      "windows-agent/src/index.mjs": "958297d53fdf04d09b43c2d8e56bcbac95400eaed6f30481146469f825d7e980",
+      "windows-agent/src/wecom-preview-task.mjs": "1061fda5f4020514ca47d37738742a3dc0a56ab60cc12163604680a1988e871a",
+      "server/cps-wecom/domain.mjs": "58018eb63928ba54e9cd0e75e78d38e693181af97931e3b59680e34f19cf7b51",
+      "public/cps-wecom-integration-api.md": "4616cbda9f840f43517b371b5650cfd063dbe6c2bc1203f243f3f0f278b1e292"
+    }
+  },
+  "verified": {
+    "focusedNodePassed": 70,
+    "isolatedPostgresPassed": 39,
+    "fullNodePassed": 2477,
+    "fullNodeOptionalPostgresSkips": 6,
+    "media": "repository-only"
+  },
+  "requiresProductionRebaseAndExactRollback": true,
+  "requiresCallerCompatibilityReview": true,
+  "noDatabaseMigration": true,
+  "realTasksSubmitted": 0
+}
