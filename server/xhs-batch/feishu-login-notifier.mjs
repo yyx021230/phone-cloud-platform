@@ -42,16 +42,25 @@ export async function notifyDailyLogouts(db, config, sender, clock = Date.now) {
     if ((await db.query("select 1 from phone_cloud_xhs_batch_records where record_key = $1", [key])).rowCount) continue;
     const batch = await readDailyBatch(db, run.runId, { clientId: config.clientId });
     if (batch?.status !== "completed") continue;
-    const slots = batch.items.filter(item => item.status === "failed" && item.reason === "confirmed_logged_out");
+    // Use terminal batch evidence, never an earlier deferred attempt or a
+    // generic task error. Keep the existing notice key to prevent replays.
+    const slots = batch.items.filter(item =>
+      (item.status === "failed" && item.reason === "confirmed_logged_out")
+      || (item.status === "skipped" && item.reason === "device_offline"));
     if (!slots.length) continue;
     const lines = slots.map(item => {
       const slot = { app1: "主 App", app2: "副 App" }[item.appSlot] || "槽位待核对";
+      if (item.reason === "device_offline") {
+        return `${label(item.deviceName) || "编号未记录"}号手机（${slot}）：采集时手机离线，小红书账号「${label(item.accountName) || "账号名称未记录"}」未采集。`;
+      }
       return `${label(item.deviceName) || "编号未记录"}号手机（${slot}）：小红书账号「${label(item.accountName) || "账号名称未记录"}」掉线。`;
     });
     const text = lines.join("\n");
     // Webhooks do not return a message ID. Claim before posting and never
     // replay if the send outcome is ambiguous.
-    const claim = { runId: run.runId, at: new Date(clock()).toISOString(), count: slots.length, status: "claimed" };
+    const offlineCount = slots.filter(item => item.reason === "device_offline").length;
+    const claim = { runId: run.runId, at: new Date(clock()).toISOString(), count: slots.length,
+      loggedOutCount: slots.length - offlineCount, offlineCount, status: "claimed" };
     const inserted = await db.query(`
       insert into phone_cloud_xhs_batch_records(record_key, data) values ($1, $2::jsonb)
       on conflict (record_key) do nothing`, [key, JSON.stringify(claim)]);

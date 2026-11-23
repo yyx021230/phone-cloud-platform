@@ -27,14 +27,14 @@ def editor_template(page):
         n for n in page.nodes if n.kind == 'android.widget.EditText']) == 5
 
 
-def plan(name, description, layout):
+def plan(name, description, layout, phone=PHONE):
     """Navigation templates contain only INITIAL editor values, never expected writes."""
     ids = LAYOUTS[layout]
     others = FIXTURE['otherFields']
     editor = frame('设置备注和描述', '备注名', '企业', '电话', '描述', '保存',
         w.Node('android.widget.TextView', name=ids['back'], position=(.05, .065)),
         w.Node('android.widget.EditText', name=ids['remarkName'], text=name),
-        *[w.Node('android.widget.EditText', name=f['resource'], text=f['text']) for f in others],
+        *[w.Node('android.widget.EditText', name=f['resource'], text=phone if f['role'] == 'phone' else f['text']) for f in others],
         w.Node('android.widget.EditText', name=ids['description'], text=description))
     pages = PATH[:6] + [editor]
     actions = ['open_menu', 'open_add', 'open_search', 'enter_phone', 'search', 'open_remark']
@@ -45,14 +45,17 @@ def plan(name, description, layout):
     if not name or description == '添加更多备注信息':
         pages += [PROFILE, editor]; actions += ['save_remark', 'open_remark']
     pages += [PROFILE, PREVIEW]; actions += ['close_remark', 'open_preview']
+    if phone != PHONE:
+        pages = [replace(page, nodes=tuple(replace(node, text=phone) if node.text == PHONE else node
+                                           for node in page.nodes)) for page in pages]
     return pages, actions
 
 
 class ScriptHarness:
     """Only Poco IO is fake; selection, write/readback, flow and guards are real."""
     def __init__(self, *, layout=0, name='', description='添加更多备注信息',
-                 fault=None, at=0, mutation=None):
-        self.pages, self.actions = plan(name, description, layout)
+                 fault=None, at=0, mutation=None, adapter_class=r.PocoRemarkDriver, phone=PHONE):
+        self.pages, self.actions = plan(name, description, layout, phone)
         self.fault, self.at, self.lease = fault, at, True
         self.attempted, self.mutations = [], []
         self.layout, self.mutation, self.index, self.pending = layout, mutation, 0, None
@@ -78,7 +81,7 @@ class ScriptHarness:
                     item.set_text = lambda value, original=write, node=node: deliver(original, node, value)
                 return items
 
-        class ActualAdapter(r.PocoRemarkDriver):
+        class ActualAdapter(adapter_class):
             def apply(self, action, expected, phone, check_budget=lambda: None, context=None):
                 owner.attempted.append(action)
                 owner.pending = action
@@ -139,7 +142,7 @@ class ScriptHarness:
                 # Search input also reflects actual delivered text rather than PHONE.
                 typed = self.pages[self.index + 1]
                 self.pages[self.index + 1] = replace(typed, nodes=tuple(
-                    replace(n, text=args[0]) if n.kind == 'android.widget.EditText'
+                    replace(n, text=args[0]) if w.is_phone_editor(n)
                     else replace(n, text='网络查找手机/邮箱：' + args[0])
                     if n.text.startswith('网络查找手机/邮箱') else n for n in typed.nodes))
         elif node.text == '保存':
@@ -293,9 +296,7 @@ def fault_case(fault, index):
         self.assertEqual(len(h.poco.effects), delivered)
         self.assertEqual(h.attempted, FULL_ACTIONS[:index + 1])
         if FULL_ACTIONS[index] == 'save_remark':
-            # Conservatively unknown even if the adapter stopped before effect;
-            # do not turn uncertain delivery into permission to save again.
-            self.assertEqual(result['remarkSaveStatus'], 'unknown')
+            self.assertEqual(result['remarkSaveStatus'], 'not_attempted' if fault == 'page' else 'unknown')
         self.assert_no_invitation(h, result)
     return test
 
@@ -308,7 +309,8 @@ def replacement_page_case(label, code):
                 h.pages[index] = frame(label)
                 h.poco.screen = h.pages[0]
                 result = h.run()
-                self.assertEqual(result['code'], code)
+                expected = 'wecom_search_result_unconfirmed' if code == 'not_found' and index != 5 else code
+                self.assertEqual(result['code'], expected)
                 self.assertFalse(result['readyToSend'])
                 self.assertEqual(len(h.poco.effects), index)
                 self.assert_no_invitation(h, result)

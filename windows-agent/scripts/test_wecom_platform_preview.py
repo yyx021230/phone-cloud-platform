@@ -334,6 +334,25 @@ class HostGuardTests(unittest.TestCase):
                 with self.assertRaises(type(error)):driver.apply(action,PROFILE,PHONE)
                 self.assertEqual(apply.call_count,1)
 
+    def test_input_search_and_save_only_reobserve_after_proven_pre_action_rejection(self):
+        from test_wecom_invite_preview import PROFILE,PHONE,Poco,text
+        from dataclasses import replace
+        different = replace(PROFILE, nodes=PROFILE.nodes + (text("changed"),))
+        for action in ("enter_phone", "search", "save_remark"):
+            for fresh in (PROFILE, different):
+                with self.subTest(action=action, same_frame=fresh == PROFILE):
+                    driver = host.PreviewRemarkEntryDriver(Poco(PROFILE),lambda:host.w.PACKAGE,lambda:True)
+                    rejected = host.w.PreActionChanged("page_changed_before_action")
+                    with patch.object(driver, "snapshot", return_value=fresh), patch.object(host.time, "sleep"), \
+                         patch.object(host.remarks.PocoRemarkDriver, "apply", side_effect=[rejected, None]) as apply:
+                        if fresh == PROFILE:
+                            driver.apply(action, PROFILE, PHONE)
+                            self.assertEqual(apply.call_count, 2)
+                        else:
+                            with self.assertRaises(host.w.PreActionChanged):
+                                driver.apply(action, PROFILE, PHONE)
+                            self.assertEqual(apply.call_count, 1)
+
     def test_add_navigation_reobserves_before_click_but_never_replays_transport(self):
         from dataclasses import replace
         from test_wecom_invite_preview import MENU,ADD,PROFILE,PHONE,Poco,text

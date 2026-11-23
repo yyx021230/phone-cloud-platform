@@ -5,6 +5,7 @@ Use run_customer_preview(PocoRemarkDriver(existing_poco, foreground, real_lease)
 The original run_preview remains available for previews without remark writes.
 """
 from dataclasses import dataclass
+import math
 import time
 import wecom_invite_preview as w
 
@@ -86,6 +87,31 @@ def remark_phone_matches(screen, phone):
                                       for n in editors(screen)) == 1
 
 
+def _remark_back(node, layout):
+    if node.kind != 'android.widget.TextView':
+        return False
+    if node.name == layout[2]:
+        return not node.text and not node.desc
+    # Device 200 uses o6e for the left arrow in the existing V2156A editor layout.
+    if (layout != V2156A_REMARK_LAYOUT or node.name != w.PACKAGE + ':id/o6e'
+            or node.text not in ('', '返回') or node.desc not in ('', '返回', '返回，按钮')):
+        return False
+    x, y = node.position
+    width, height = node.size
+    return .03 <= x <= .095 and .045 <= y <= .105 and .07 <= width <= .17 and .035 <= height <= .09
+
+
+def _could_cover(node, target):
+    x, y = node.position
+    width, height = node.size
+    target_x, target_y = target.position
+    target_width, target_height = target.size
+    if not all(math.isfinite(v) for v in (x, y, width, height)):
+        return True
+    return (abs(x - target_x) < (width + target_width) / 2
+            and abs(y - target_y) < (height + target_height) / 2)
+
+
 @dataclass(frozen=True)
 class RemarkContext:
     expected: tuple
@@ -120,33 +146,58 @@ def resolve_remark(action, screen, phone, context=None):
     if action == "save_remark":
         return w.unique(screen.matching(lambda n: n.labeled("保存")))
     if action == "close_remark":
-        return w.unique(screen.matching(lambda n: n.kind == "android.widget.TextView"
-                                       and n.name == remark_layout(screen)[2] and not n.text and not n.desc))
+        layout = remark_layout(screen)
+        return w.unique(screen.matching(lambda node: _remark_back(node, layout)), 'close_remark')
     raise w.StopPreview("remark_action_not_allowed")
 
 
 class PocoRemarkDriver(w.PocoPreviewDriver):
     """Dedicated adapter; fresh page, live attributes and real lease per write."""
+    def _settle_unchanged_remark(self, action, expected, fresh, phone, context, check_budget):
+        # Observe before any write. The existing action below still inspects the
+        # live control, deadline and lease immediately before issuing it.
+        if action not in ("fill_remark", "fill_description", "save_remark") or not remark_phone_matches(expected, phone):
+            raise w.PreActionChanged("page_changed_before_action")
+        layout = remark_layout(expected)
+        target = resolve_remark(action, expected, phone, context)
+        for _ in range(3):
+            w.guard(fresh)
+            if (remark_layout(fresh) != layout or values(fresh) != context.expected
+                    or resolve_remark(action, fresh, phone, context) != target
+                    or any(n.visible and n not in expected.nodes and _could_cover(n, target)
+                           for n in fresh.nodes)):
+                break
+            check_budget()
+            self._guard_host()
+            time.sleep(.25)
+            check_budget()
+            confirmed = self.snapshot()
+            if confirmed == fresh:
+                return confirmed
+            fresh = confirmed
+        raise w.PreActionChanged("page_changed_before_action")
+
     def apply(self, action, expected_screen, phone, check_budget=lambda: None, context=None):
         if action not in REMARK_ACTIONS:
             return super().apply(action, expected_screen, phone, check_budget)
         fresh = self.snapshot()
         if fresh != expected_screen:
-            raise w.StopPreview("page_changed_before_action")
+            fresh = self._settle_unchanged_remark(action, expected_screen, fresh, phone, context, check_budget)
         node = resolve_remark(action, fresh, phone, context)
         # Resource identifiers are observed on 67, never guessed coordinates.
         selector = {"type": node.kind, "name": node.name} if action in (
             "fill_remark", "fill_description", "close_remark") else {"type": node.kind, "text": node.text}
         query = self.poco(**selector)
-        if len(query) == 0:
-            raise w.StopPreview("ambiguous_or_missing_element")
-        item = w.unique(list(query))
+        count = len(query)
+        if count != 1:
+            raise w.SelectionRejected("live_" + action, count)
+        item = w.unique(list(query), "live_" + action)
         if (item.attr("visible") is not True or item.attr("enabled") is not True
                 or (item.attr("text") or "") != node.text
                 or (item.attr("contentDescription") or "") != node.desc
                 or (item.attr("name") or "") != node.name
                 or tuple(item.get_position()) != node.position or tuple(item.get_size()) != node.size):
-            raise w.StopPreview("element_changed_before_action")
+            raise w.PreActionChanged("element_changed_before_action")
         self._guard_host()
         check_budget()
         if action in ("fill_remark", "fill_description"):
@@ -166,6 +217,11 @@ class _RemarkingDriver:
         self.save_status = "not_attempted"
         self.prepared = False
         self.events = []
+        self.active_remark_step = None
+
+    @property
+    def recovered_read_timeouts(self):
+        return getattr(self.driver, "recovered_read_timeouts", 0)
 
     def snapshot(self):
         return self.driver.snapshot()
@@ -217,18 +273,27 @@ class _RemarkingDriver:
         raise w.StopPreview("remark_observation_budget_exhausted")
 
     def perform(self, action, screen, phone, check_budget, context=None):
+        self.active_remark_step = action
         resolve_remark(action, screen, phone, context)
         check_budget()
         if action == "save_remark":
             # A transport failure after this point can have saved. Never retry.
             self.save_status = "unknown"
-        self.driver.apply(action, screen, phone, check_budget, context=context)
+        try:
+            self.driver.apply(action, screen, phone, check_budget, context=context)
+        except (w.PreActionChanged, w.SelectionRejected):
+            if action == "save_remark":
+                self.save_status = "not_attempted"
+            raise
         self.events.append({"step": action})
 
     def profile(self, phone, check_budget):
+        self.active_remark_step = "verify_profile"
         def matches(screen):
             if screen.has("个人信息") or screen.has("客户详情"):
                 if not w.profile_matches(screen, phone):
+                    if w.profile_is_still_loading(screen):
+                        return False
                     raise w.StopPreview("profile_phone_mismatch")
                 if screen.has("发消息"):
                     raise w.StopPreview("already_contact")
@@ -272,6 +337,7 @@ class _RemarkingDriver:
             screen = self.profile(phone, check_budget)
             # Reopen and read persisted values; navigation alone is not proof.
             self.perform("open_remark", screen, phone, check_budget)
+            self.active_remark_step = "verify_remark_save"
             screen = self.read_until(remark_page, check_budget)
             if values(screen) != expected:
                 raise w.StopPreview("remark_persistence_unconfirmed")
@@ -284,6 +350,7 @@ class _RemarkingDriver:
         else:
             self.save_status = "not_needed"
         if self.require_remark_phone:
+            self.active_remark_step = "verify_remark_phone"
             second = self.driver.snapshot(); w.guard(second); check_budget()
             if values(second) != expected or not remark_phone_matches(second, phone):
                 raise w.StopPreview('remark_phone_not_verified')
@@ -292,6 +359,7 @@ class _RemarkingDriver:
         self.perform("close_remark", screen, phone, check_budget, context)
         screen = self.profile(phone, check_budget)
         self.prepared = True
+        self.active_remark_step = None
         return screen
 
     def apply(self, action, expected_screen, phone, check_budget):
@@ -319,5 +387,7 @@ def run_customer_preview(driver, request, timeout=120, max_reads=90,
     result.update(workflowVersion="wecom-customer-preview-v2", remarkSaved=wrapper.saved,
                   remarkSaveStatus=wrapper.save_status, remarkPrepared=wrapper.prepared,
                   remarkEvents=wrapper.events)
+    if wrapper.active_remark_step is not None and "failureCandidateCount" not in result:
+        result["failureStep"] = wrapper.active_remark_step
     if require_remark_phone:result['remarkPhoneSet'] = wrapper.remark_phone_set
     return result

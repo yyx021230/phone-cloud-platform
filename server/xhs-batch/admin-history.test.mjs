@@ -160,7 +160,7 @@ test("daily admin API and notifier use the real PostgreSQL schema", {
     assert.equal(await readDailyBatch(pool, completed.runId, { clientId: "another-client" }), null);
   });
 
-  await t.test("one confirmed-logout message per eligible completed batch, including concurrent workers", async () => {
+  await t.test("one mixed logout/offline message per completed batch, including concurrent workers", async () => {
     const sends = [];
     const sender = {
       send: async text => { sends.push(text); return { status: "sent" }; },
@@ -168,12 +168,62 @@ test("daily admin API and notifier use the real PostgreSQL schema", {
     await Promise.all([notifyDailyLogouts(pool, config, sender, now), notifyDailyLogouts(pool, config, sender, now)]);
     await notifyDailyLogouts(pool, config, sender, now);
     assert.equal(sends.length, 1);
-    assert.equal(sends[0], '11号手机（副 App）：小红书账号「合成账号  at id="all"    次行」掉线。');
+    assert.equal(sends[0], '11号手机（副 App）：小红书账号「合成账号  at id="all"    次行」掉线。\n'
+      + '14号手机（副 App）：采集时手机离线，小红书账号「合成账号 14」未采集。');
     const claim = (await pool.query("select data from phone_cloud_xhs_batch_records where starts_with(record_key,'notice/')")).rows[0].data;
     assert.equal(claim.status, "sent");
-    assert.equal(claim.count, 1);
+    assert.equal(claim.count, 2);
+    assert.equal(claim.loggedOutCount, 1);
+    assert.equal(claim.offlineCount, 1);
     assert.deepEqual((await pool.query("select data from phone_cloud_xhs_batch_records where record_key=$1",
       [`run/${completed.runId}`])).rows[0].data, completed);
+  });
+
+  await t.test("offline-only batches notify once; busy, unknown, recovered and removed slots do not", async () => {
+    const offline = { ...item("21", "skipped", "device_offline"), appSlot: "app1" };
+    const run = daily(id("1"), { items: [offline,
+      item("22", "skipped", "device_busy_window_expired"), item("23", "unknown", "device_offline"),
+      item("24", "succeeded", "device_offline"), item("25", "skipped", "device_not_listed"),
+      item("26", "skipped", "target_removed_from_allowlist"), item("27", "failed", "device_command_timeout"),
+    ] });
+    for (const value of [run, daily(id("2"), { status: "running", items: [offline] }),
+      daily(id("3"), { scheduledAt: "2026-11-08T18:00:00.000Z", requestId: "daily:2026-11-09", items: [offline] })]) {
+      await pool.query("insert into phone_cloud_xhs_batch_records(record_key,data) values($1,$2)",
+        [`run/${value.runId}`, JSON.stringify(value)]);
+    }
+    const sends = [], sender = { send: async text => { sends.push(text); return { status: "sent" }; } };
+    await Promise.all([notifyDailyLogouts(pool, config, sender, now), notifyDailyLogouts(pool, config, sender, now)]);
+    await notifyDailyLogouts(pool, config, sender, now);
+    assert.deepEqual(sends, ['21号手机（主 App）：采集时手机离线，小红书账号「合成账号 21」未采集。']);
+    const notice = (await pool.query("select data from phone_cloud_xhs_batch_records where record_key=$1",
+      [`notice/xhs-logged-out/${run.runId}`])).rows[0].data;
+    assert.deepEqual({ count: notice.count, offline: notice.offlineCount, logout: notice.loggedOutCount },
+      { count: 1, offline: 1, logout: 0 });
+  });
+
+  await t.test("existing login-era claims suppress a replay after adding offline notifications", async () => {
+    const run = daily(id("4"), { items: [item("31", "skipped", "device_offline")] });
+    await pool.query("insert into phone_cloud_xhs_batch_records(record_key,data) values($1,$2)",
+      [`run/${run.runId}`, JSON.stringify(run)]);
+    await pool.query("insert into phone_cloud_xhs_batch_records(record_key,data) values($1,$2)",
+      [`notice/xhs-logged-out/${run.runId}`, JSON.stringify({ status: "delivery_unknown", count: 1 })]);
+    const sender = { send: async () => assert.fail("an existing claim is GET-only, never replayed") };
+    await notifyDailyLogouts(pool, config, sender, now);
+  });
+
+  await t.test("ambiguous offline-only delivery is persisted and never replayed", async () => {
+    const run = daily(id("5"), { items: [item("41", "skipped", "device_offline")] });
+    await pool.query("insert into phone_cloud_xhs_batch_records(record_key,data) values($1,$2)",
+      [`run/${run.runId}`, JSON.stringify(run)]);
+    let sends = 0;
+    const sender = { send: async () => { sends++; throw new Error("timeout"); } };
+    await notifyDailyLogouts(pool, config, sender, now);
+    await notifyDailyLogouts(pool, config, sender, now);
+    assert.equal(sends, 1);
+    const notice = (await pool.query("select data from phone_cloud_xhs_batch_records where record_key=$1",
+      [`notice/xhs-logged-out/${run.runId}`])).rows[0].data;
+    assert.equal(notice.status, "delivery_unknown");
+    assert.equal(notice.offlineCount, 1);
   });
 
   await t.test("an ambiguous send result is kept and never replayed", async () => {

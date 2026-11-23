@@ -28,7 +28,10 @@ OBSERVED_HOME_MENU = "com.tencent.wework:id/nt3"
 OBSERVED_HOME_MENUS = (OBSERVED_HOME_MENU, "com.tencent.wework:id/o70", "com.tencent.wework:id/o7b", "com.tencent.wework:id/ns5", "com.tencent.wework:id/ns8", "com.tencent.wework:id/n30", "com.tencent.wework:id/nd7")
 OBSERVED_ALERT_SHORTCUTS = ("com.tencent.wework:id/o70", "com.tencent.wework:id/o7b")
 OBSERVED_PHONE_SEARCH_VIEW = "com.tencent.wework:id/m0f"
-OBSERVED_PHONE_SEARCH_VIEWS = (OBSERVED_PHONE_SEARCH_VIEW, "com.tencent.wework:id/m0r")
+OBSERVED_PHONE_SEARCH_VIEWS = (
+    OBSERVED_PHONE_SEARCH_VIEW, "com.tencent.wework:id/m0r",
+    "com.tencent.wework:id/m0s",  # Device 200, Poco tree from natural task 181120.
+)
 # The Vivo keyboard exposes its own EditText in the Poco hierarchy.
 VIVO_IME_COMPOSING_EDITOR = "com.vivo.ai.ime:id/composing_text"
 OBSERVED_PROGRESS_VIEWS = ("com.tencent.wework:id/krm", "com.tencent.wework:id/krw")
@@ -48,6 +51,21 @@ HUMAN_MARKERS = ("请完成验证", "安全验证", "拖动滑块", "拼图", "�
 
 class StopPreview(Exception):
     """Only fixed public error codes, never raw UI text or provider errors."""
+
+
+class SelectionRejected(StopPreview):
+    def __init__(self, step, count):
+        super().__init__("ambiguous_or_missing_element")
+        self.step, self.count = step, count
+
+
+class PreActionChanged(StopPreview):
+    """The adapter detected a change before issuing any UI mutation."""
+
+
+class HomeNotificationBlocked(StopPreview):
+    def __init__(self):
+        super().__init__("wecom_home_notification_blocking")
 
 
 @dataclass(frozen=True)
@@ -125,7 +143,11 @@ def validate_request(request):
     return phone
 
 
-def guard(screen):
+def has_not_found_notice(screen):
+    return any(screen.has(v) for v in ("该用户不存在", "用户不存在", "未找到相关用户"))
+
+
+def guard(screen, *, check_not_found=True):
     if screen.package != PACKAGE:
         raise StopPreview("wrong_foreground_app")
     visible_ids = {n.name for n in screen.nodes if n.visible}
@@ -152,18 +174,62 @@ def guard(screen):
         raise StopPreview("human_required")
     if any(screen.has(v) for v in ("手机号登录", "登录", "登录已过期", "重新登录", "登录失效，请重新登录。", "登录失效，请重新登录")):
         raise StopPreview("login_required")
-    if any(screen.has(v) for v in ("该用户不存在", "用户不存在", "未找到相关用户")):
+    if check_not_found and has_not_found_notice(screen):
         raise StopPreview("not_found")
 
 
-def unique(nodes):
+def unique(nodes, step=None):
     if len(nodes) != 1:
+        if step is not None:
+            raise SelectionRejected(step, len(nodes))
         raise StopPreview("ambiguous_or_missing_element")
     return nodes[0]
 
 
 def is_home(screen):
     return all(screen.has(v) for v in ("消息", "工作台", "通讯录"))
+
+
+def home_notification_covers_shortcut(screen):
+    """Match the native heads-up card observed over 200's top toolbar."""
+    if screen.package != PACKAGE or not is_home(screen):
+        return False
+    header_roles = {
+        ("android:id/notification_top_line", "android.view.ViewGroup"),
+        ("android:id/app_name_text", "android.widget.TextView"),
+    }
+    for card in screen.nodes:
+        if not (card.visible and card.kind == "android.view.View"
+                and card.name == "com.android.systemui:id/backgroundNormal"):
+            continue
+        x, y = card.position
+        width, height = card.size
+        left, right = x - width / 2, x + width / 2
+        top, bottom = y - height / 2, y + height / 2
+        if not (0 <= left <= .75 and .90 <= right <= 1 and 0 <= top <= .08 and .10 <= bottom <= .25):
+            continue
+        roles = {(n.name, n.kind) for n in screen.nodes if n.visible
+                 and left <= n.position[0] <= right and top <= n.position[1] <= bottom}
+        if header_roles <= roles:
+            return True
+    return False
+
+
+def _observed_200_home_shortcut(screen, node):
+    # Natural 200 task 180910 + read-only visual confirmation: o7c is the
+    # right-hand plus, and o7n is the adjacent magnifier. Use neither alone.
+    if node.name != PACKAGE + ":id/o7c" or node.desc:
+        return False
+    x, y = node.position
+    width, height = node.size
+    if not (.90 <= x <= .97 and .045 <= y <= .11 and .09 <= width <= .18 and .035 <= height <= .10):
+        return False
+    adjacent_search = screen.matching(lambda n: (
+        n.kind == "android.widget.TextView" and n.name == PACKAGE + ":id/o7n"
+        and not n.text and not n.desc and .09 <= x - n.position[0] <= .18
+        and abs(y - n.position[1]) <= .012
+        and abs(width - n.size[0]) <= .025 and abs(height - n.size[1]) <= .02))
+    return len(adjacent_search) == 1
 
 
 def is_menu(screen):
@@ -193,7 +259,7 @@ def is_observed_progress(screen):
 
 
 def editor(screen):
-    return unique(screen.matching(is_phone_editor))
+    return unique(screen.matching(is_phone_editor), "phone_input")
 
 
 def customer_detail_phone(screen):
@@ -273,7 +339,18 @@ def profile_matches(screen, phone):
                     for n in screen.nodes))
 
 
+def profile_is_still_loading(screen):
+    """A title without any complete phone value is not a verified mismatch."""
+    return not any(n.visible and n.kind == "android.widget.TextView"
+                   and re.fullmatch(r"(?:电话)?1[3-9][0-9]{9}", re.sub(r"[\s-]", "", n.text))
+                   for n in screen.nodes)
+
+
 DUAL_ACCOUNT_HINT = "对方同时使用微信和企业微信"
+DUAL_ACCOUNT_LAYOUTS = (
+    ("dz9", "dz_", "dzg", "dzh"),
+    ("dzi", "dzj", "dzq", "dzr"),  # Device 200, natural task 181355.
+)
 
 
 def personal_wechat_entry(screen):
@@ -283,16 +360,16 @@ def personal_wechat_entry(screen):
     if not screen.has("个人信息") or screen.has(SEND) or screen.has("添加为联系人"):
         raise StopPreview("dual_wechat_entry_unverified")
 
-    def observed(resource, kind):
-        matches = screen.matching(lambda n: n.kind == kind and n.name == PACKAGE + ":id/" + resource)
-        if len(matches) != 1:
-            raise StopPreview("dual_wechat_entry_unverified")
-        return matches[0]
-
-    personal = observed("dz9", "android.widget.TextView")
-    personal_icon = observed("dz_", "android.widget.ImageView")
-    enterprise = observed("dzg", "android.widget.TextView")
-    enterprise_icon = observed("dzh", "android.widget.ImageView")
+    kinds = ("android.widget.TextView", "android.widget.ImageView") * 2
+    layouts = []
+    for resources in DUAL_ACCOUNT_LAYOUTS:
+        rows = [screen.matching(lambda n: n.kind == kind and n.name == PACKAGE + ":id/" + resource)
+                for resource, kind in zip(resources, kinds)]
+        if all(len(nodes) == 1 for nodes in rows):
+            layouts.append(tuple(nodes[0] for nodes in rows))
+    if len(layouts) != 1:
+        raise StopPreview("dual_wechat_entry_unverified")
+    personal, personal_icon, enterprise, enterprise_icon = layouts[0]
     if (not personal.text or not enterprise.text
             or abs(personal.position[1] - personal_icon.position[1]) > .03
             or abs(enterprise.position[1] - enterprise_icon.position[1]) > .03
@@ -307,17 +384,20 @@ def resolve_action(action, screen, phone):
     if screen.has(SEND):
         raise StopPreview("send_boundary_reached")
     if action == "open_menu" and is_home(screen):
+        if home_notification_covers_shortcut(screen):
+            raise HomeNotificationBlocked()
         return unique(screen.matching(lambda n: (
             (n.kind in ("android.widget.ImageView", "android.widget.ImageButton", "android.widget.Button")
              and any(n.labeled(v) for v in ("+", "更多", "添加")))
             or (n.kind == "android.widget.TextView" and not n.text
                 and (n.name in OBSERVED_HOME_MENUS and not n.desc
-                     or n.name in OBSERVED_ALERT_SHORTCUTS and n.desc == "快捷操作，有新提醒，按钮")))
-            and n.position[0] > 0.75 and n.position[1] < 0.18))
+                     or n.name in OBSERVED_ALERT_SHORTCUTS and n.desc == "快捷操作，有新提醒，按钮"
+                     or _observed_200_home_shortcut(screen, n))))
+            and n.position[0] > 0.75 and n.position[1] < 0.18), "home_menu")
     if action == "open_add" and is_menu(screen):
-        return unique(screen.matching(lambda n: n.labeled("添加客户") or n.labeled("加微信")))
+        return unique(screen.matching(lambda n: n.labeled("添加客户") or n.labeled("加微信")), "add_customer")
     if action == "open_search" and is_add_page(screen):
-        return unique(screen.matching(lambda n: n.labeled("搜索手机号添加")))
+        return unique(screen.matching(lambda n: n.labeled("搜索手机号添加")), "open_phone_search")
     if action == "enter_phone":
         node = editor(screen)
         if not node.labeled("手机号"):
@@ -329,7 +409,7 @@ def resolve_action(action, screen, phone):
         if editor(screen).text != phone:
             raise StopPreview("phone_readback_mismatch")
         return unique(screen.matching(lambda n: re.sub(r"\s", "", n.text).replace("：", ":")
-                                      == "网络查找手机/邮箱:" + phone))
+                                      == "网络查找手机/邮箱:" + phone), "submit_phone_search")
     if action == "open_personal_wechat":
         node = personal_wechat_entry(screen)
         if node is not None:
@@ -337,7 +417,7 @@ def resolve_action(action, screen, phone):
     if action == "open_preview" and profile_matches(screen, phone):
         if screen.has("发消息"):
             raise StopPreview("already_contact")
-        return unique(screen.matching(lambda n: n.labeled("添加为联系人")))
+        return unique(screen.matching(lambda n: n.labeled("添加为联系人")), "add_contact")
     raise StopPreview("action_not_allowed")
 
 
@@ -356,6 +436,8 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
     preview_frames = 0
     empty_input_frame = None
     home_menu_frame = None
+    home_notification_until = None
+    home_notification_reads = 0
     search_input_frame = None
     search_progress_seen = False
     returned_search_frame = None
@@ -364,12 +446,46 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
     returned_home = None
     reopened_search = False
     home_activity_proof = getattr(driver, "home_activity_proof", None)
+    selection_failure = None
+    selection_reads = 0
+    search_read_epoch = None
+    not_found_frame = None
+    failure_step = "home_menu"
 
     def result(status, code):
         return {"workflowVersion": WORKFLOW, "status": status, "code": code,
                 "readyToSend": status == "ready_before_send",
                 "invitationSent": False, "remarkSaved": False,
                 "stage": stage, "events": events}
+
+    def observe_selection(select, *, keep_other_step=False):
+        nonlocal selection_failure, selection_reads
+        try:
+            node = select()
+        except SelectionRejected as error:
+            # An incomplete or duplicate node can be a transition frame. Only
+            # observe again, and throw if this observation never settles.
+            selection_reads = selection_reads + 1 if selection_failure == error.step else 1
+            selection_failure = error.step
+            if selection_reads >= 4:
+                raise
+            return None
+        if not keep_other_step or selection_failure == "phone_input":
+            selection_failure, selection_reads = None, 0
+        return node
+
+    def wait_for_home_notification():
+        nonlocal home_notification_until, home_notification_reads, home_menu_frame
+        nonlocal selection_failure, selection_reads
+        home_menu_frame = None
+        selection_failure, selection_reads = None, 0
+        now = clock()
+        if home_notification_until is None:
+            home_notification_until = now + 15
+        if home_notification_reads >= 12 or now >= home_notification_until:
+            raise HomeNotificationBlocked()
+        home_notification_reads += 1
+        sleep(1)
 
     try:
         phone = validate_request(request)
@@ -389,7 +505,22 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
             check_budget()
             screen = driver.snapshot()
             check_budget()
-            guard(screen)
+            guard(screen, check_not_found=False)
+            if has_not_found_notice(screen):
+                current_epoch = getattr(driver, "recovered_read_timeouts", 0)
+                editors = screen.matching(is_phone_editor)
+                conflicting_page = any(screen.has(label) for label in (
+                    SEND, DUAL_ACCOUNT_HINT, "查找中", "个人信息", "客户详情"))
+                if (stage != "profile" or search_read_epoch != current_epoch
+                        or conflicting_page or len(editors) > 1 or any(node.text != phone for node in editors)):
+                    raise StopPreview("wecom_search_result_unconfirmed")
+                reads += 1
+                if screen == not_found_frame:
+                    return {**result("stopped", "not_found"), "failureStep": "read_search_result"}
+                not_found_frame = screen
+                sleep(.25)
+                continue
+            not_found_frame = None
             if stage in ("profile", "personal_profile", "preview") and is_observed_progress(screen):
                 # An acknowledged operation is still in progress. Keep the
                 # original deadline/cancellation; never click it again.
@@ -401,6 +532,10 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
                 sleep(0.25)
                 continue
             reads += 1
+            if stage == "entry" and home_notification_covers_shortcut(screen):
+                failure_step = "home_menu"
+                wait_for_home_notification()
+                continue
             if stage == "profile" and search_progress_seen and home_activity_proof is not None:
                 home = home_activity_proof(screen)
                 if home is not None:
@@ -444,7 +579,12 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
                         original_home = home_activity_proof(screen)
                     guard_observation=getattr(driver,'guard_input_observation',None)
                     if guard_observation is not None:guard_observation()
-                    check_budget();resolve_action('open_menu',screen,phone)
+                    check_budget()
+                    failure_step = "home_menu"
+                    if observe_selection(lambda: resolve_action("open_menu", screen, phone)) is None:
+                        home_menu_frame = None
+                        sleep(.25)
+                        continue
                     if home_menu_frame!=screen:
                         observe=getattr(driver,'observe_action_change',None)
                         if home_menu_frame is not None and observe is not None:
@@ -460,6 +600,7 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
             elif stage == "add" and is_add_page(screen):
                 action, next_stage = "open_search", "search"
             elif stage == "search":
+                failure_step = "phone_input"
                 input_guard=getattr(driver,'guard_input_observation',None)
                 if input_guard is not None:input_guard()
                 check_budget()
@@ -467,7 +608,10 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
                     # First write only after two stable, canonical empty frames.
                     # The adapter still compares a THIRD fresh frame before the
                     # single set_text; a later change stops without retry.
-                    resolve_action("enter_phone",screen,phone)
+                    if observe_selection(lambda: resolve_action("enter_phone", screen, phone)) is None:
+                        empty_input_frame = None
+                        sleep(.25)
+                        continue
                     if empty_input_frame!=screen:
                         observe=getattr(driver,'observe_input_change',None)
                         if empty_input_frame is not None and observe is not None:
@@ -479,19 +623,25 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
                 else:
                     empty_input_frame=None
             elif stage == "readback":
-                if not screen.matching(is_phone_editor):
+                failure_step = "phone_input"
+                phone_editor = observe_selection(lambda: editor(screen), keep_other_step=True)
+                if phone_editor is None:
                     search_input_frame = None
                     sleep(0.25)
                     continue
-                value = editor(screen).text
+                value = phone_editor.text
                 if value not in ("", "手机号", phone):
                     raise StopPreview("phone_readback_mismatch")
-                if value == phone and screen.matching(lambda n: n.text.startswith("网络查找手机/邮箱")):
+                if value == phone:
                     # The network-search row can appear before the keyboard and
                     # its click listener have settled. Observe two identical
                     # target-bound frames, then use the existing fresh action
                     # guard. This never repeats an already delivered search.
-                    resolve_action("search", screen, phone)
+                    failure_step = "submit_phone_search"
+                    if observe_selection(lambda: resolve_action("search", screen, phone)) is None:
+                        search_input_frame = None
+                        sleep(.25)
+                        continue
                     if search_input_frame != screen:
                         search_input_frame = screen
                         sleep(0.25)
@@ -506,7 +656,11 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
                 sleep(.25)
                 continue
             elif stage in ("profile", "personal_profile") and (screen.has("个人信息") or screen.has("客户详情")):
+                failure_step = "verify_profile"
                 if not profile_matches(screen, phone):
+                    if profile_is_still_loading(screen):
+                        sleep(.25)
+                        continue
                     raise StopPreview("profile_phone_mismatch")
                 if screen.has("发消息"):
                     raise StopPreview("already_contact")
@@ -527,19 +681,39 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
                     if returned_search_count >= 3:
                         raise StopPreview("wecom_search_returned_without_result")
             if action:
-                resolve_action(action, screen, phone)
+                failure_step = action
+                if observe_selection(lambda: resolve_action(action, screen, phone)) is None:
+                    sleep(.25)
+                    continue
+                if action == "search":
+                    search_read_epoch = getattr(driver, "recovered_read_timeouts", 0)
                 check_budget()
-                driver.apply(action, screen, phone, check_budget)
+                try:
+                    driver.apply(action, screen, phone, check_budget)
+                except HomeNotificationBlocked:
+                    if action != "open_menu":
+                        raise
+                    # This exception is raised only by a guard before the tap.
+                    wait_for_home_notification()
+                    continue
                 events.append({"step": action})
                 stage = next_stage
+                if action == "search":
+                    failure_step = "read_search_result"
             sleep(0.25)
         raise StopPreview("observation_budget_exhausted")
     except StopPreview as exc:
-        return result("stopped", str(exc))
+        code = "wecom_search_result_unconfirmed" if str(exc) == "not_found" else str(exc)
+        details = {"failureStep": failure_step}
+        if isinstance(exc, SelectionRejected):
+            details = {"failureStep": exc.step, "failureCandidateCount": exc.count}
+            if exc.step == "home_menu":
+                code = "wecom_home_shortcut_missing" if exc.count == 0 else "wecom_home_shortcut_ambiguous"
+        return {**result("stopped", code), **details}
     except Exception:
         # A transport may have executed before failing. Never replay or log its
         # exception (which can contain the phone number / raw hierarchy).
-        return result("stopped", "executor_error_no_replay")
+        return {**result("stopped", "executor_error_no_replay"), "failureStep": failure_step}
 
 
 class PocoPreviewDriver:
@@ -618,9 +792,11 @@ class PocoPreviewDriver:
 
     def apply(self, action, expected_screen, phone, check_budget=lambda: None):
         fresh = self.snapshot()
+        if action == "open_menu" and home_notification_covers_shortcut(fresh):
+            raise HomeNotificationBlocked()
         if fresh != expected_screen:
             if action in ('enter_phone','open_menu'):self.observe_action_change(action,expected_screen,fresh)
-            raise StopPreview("page_changed_before_action")
+            raise PreActionChanged("page_changed_before_action")
         node = resolve_action(action, fresh, phone)
         if action == "open_personal_wechat":
             selector = {"type": node.kind, "name": node.name, "text": node.text}
@@ -632,15 +808,22 @@ class PocoPreviewDriver:
             selector = {"type": node.kind, "name": node.name}
         else:
             raise StopPreview("element_has_no_stable_selector")
-        matches = list(self.poco(**selector))
-        item = unique(matches)
+        if node.name.startswith(PACKAGE + ":id/"):
+            selector["name"] = node.name
+        query = self.poco(**selector)
+        # An empty Poco proxy cannot be iterated reliably. Establish the count
+        # before resolving any live item, and never take the first of several.
+        count = len(query)
+        if count != 1:
+            raise SelectionRejected("live_" + action, count)
+        item = unique(list(query), "live_" + action)
         # Recheck position and visible/enabled after resolving the live selector.
         if (item.attr("visible") is not True or item.attr("enabled") is not True
                 or (item.attr("text") or "") != node.text
-                or (action == "open_personal_wechat" and (item.attr("name") or "") != node.name)
+                or ("name" in selector and (item.attr("name") or "") != node.name)
                 or (item.attr("contentDescription") or "") != node.desc
                 or tuple(item.get_position()) != node.position or tuple(item.get_size()) != node.size):
-            raise StopPreview("element_changed_before_action")
+            raise PreActionChanged("element_changed_before_action")
         self._guard_host()
         check_budget()
         if action == "enter_phone":

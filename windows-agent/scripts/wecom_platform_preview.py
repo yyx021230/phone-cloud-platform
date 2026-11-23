@@ -135,20 +135,29 @@ class PreviewRemarkEntryDriver(invitation.InvitationDriverMixin, remarks.PocoRem
         super().__init__(poco, foreground, lease_valid)
         self.wake_if_needed=wake_if_needed
         self.recipient_read_revalidate = None
+        self.recovered_read_timeouts = 0
+        self.home_read_retried = False
         self.last_observed_page = None
 
     @observed('hierarchy.snapshot')
     def snapshot(self):
         self.wake_if_needed()
-        if self.recipient_read_revalidate is not None:
+        if self.recipient_read_revalidate is not None and self.recovered_read_timeouts == 0:
             self.last_observed_page = read_home_snapshot(super().snapshot, self.recipient_read_revalidate)
         else:
             self.last_observed_page = super().snapshot()
         return self.last_observed_page
 
     def home_snapshot(self, revalidate):
+        if self.home_read_retried:
+            return self.snapshot()
+
+        def revalidate_once():
+            revalidate()
+            self.home_read_retried = True
+
         self.wake_if_needed()
-        self.last_observed_page = read_home_snapshot(super().snapshot, revalidate)
+        self.last_observed_page = read_home_snapshot(super().snapshot, revalidate_once)
         return self.last_observed_page
 
     def snapshot_after_send(self):
@@ -165,14 +174,27 @@ class PreviewRemarkEntryDriver(invitation.InvitationDriverMixin, remarks.PocoRem
                 return self._apply(action, expected_screen, phone, check_budget, context)
 
     def _apply(self, action, expected_screen, phone, check_budget, context):
+        if action in ("enter_phone", "search", "fill_remark", "fill_description", "save_remark", "close_remark"):
+            try:
+                return super().apply(action, expected_screen, phone, check_budget, context=context)
+            except (w.PreActionChanged, w.SelectionRejected):
+                # Neither adapter has issued a mutation for these exceptions.
+                # Only proceed if the exact original frame returns. The parent
+                # checks it and the live target again before a single mutation.
+                check_budget()
+                self.guard_input_observation()
+                time.sleep(.25)
+                check_budget()
+                if self.snapshot() != expected_screen:
+                    raise
+                return super().apply(action, expected_screen, phone, check_budget, context=context)
         if action not in ("open_remark", "open_menu", "open_add", "open_search"):
             return super().apply(action, expected_screen, phone, check_budget, context=context)
         for attempt in range(3):
             try:
                 return super().apply(action, expected_screen, phone, check_budget, context=context)
             except w.StopPreview as error:
-                # Both fixed codes are raised BEFORE the click in the audited
-                # parent adapter. Never retry transport errors, input or save.
+                # Both fixed codes are raised before a navigation click.
                 if str(error) not in ("page_changed_before_action", "element_changed_before_action") or attempt == 2:
                     raise
                 check_budget()
@@ -801,12 +823,18 @@ def run_host(value, diagnostic_stream=None, *, authority=None, capture_failures=
             budget()
 
         with trace.phase("home_navigation", 60, "home_navigation_timeout"):
-            home_snapshot = (lambda: driver.home_snapshot(revalidate_scoped_read)) if scoped_201 else driver.snapshot
+            def home_snapshot():
+                page = driver.home_snapshot(revalidate_scoped_read)
+                w.guard(page, check_not_found=False)
+                if w.has_not_found_notice(page):
+                    raise SafeStop("wecom_search_result_unconfirmed")
+                return page
+
             until=min(deadline,time.monotonic()+60); home=False; update_dismissed=False; blank_frames=0; home_steps=0
             while home_steps < 20:
                 budget()
                 if time.monotonic()>=until: raise SafeStop("home_navigation_timeout")
-                page=home_snapshot(); w.guard(page)
+                page=home_snapshot()
                 if authority is not None:authority.observe_page('home',page)
                 # 201's startup update markers are already in the guarded
                 # tree. An immediate duplicate dump can stall the reader.
@@ -825,7 +853,7 @@ def run_host(value, diagnostic_stream=None, *, authority=None, capture_failures=
                     startup_click(poco,w.PACKAGE,lambda current:all(current.has(v) for v in ("发现新版本","立即更新","取消")),lambda n:n.kind in ("android.widget.Button","android.widget.TextView") and n.text=="取消")
                     update_dismissed=True; continue
                 if w.is_home(page) and not w.is_menu(page):
-                    second=home_snapshot();w.guard(second)
+                    second=home_snapshot()
                     if w.is_home(second) and not w.is_menu(second):home=True;break
                     continue
                 def return_back():
@@ -856,8 +884,11 @@ def run_host(value, diagnostic_stream=None, *, authority=None, capture_failures=
         remaining=min(120,deadline-time.monotonic()-10)
         if remaining<10:raise SafeStop("preview_job_budget_exhausted")
         with trace.phase("recipient_search"):
-            if scoped_201:
-                driver.recipient_read_revalidate = revalidate_scoped_read
+            def revalidate_recipient_read():
+                revalidate_scoped_read()
+                driver.recovered_read_timeouts += 1
+
+            driver.recipient_read_revalidate = revalidate_recipient_read
             try:
                 result=remarks.run_customer_preview(driver,{"phoneNumber":config["phoneNumber"],"remarkName":config["remarkName"],"description":config["description"]},timeout=remaining,max_reads=100,replace_name=config.get("mode") == "send" or config.get('requireRemarkPhone') is True,require_remark_phone=config.get('requireRemarkPhone',False))
             finally:
@@ -923,6 +954,11 @@ def run_host(value, diagnostic_stream=None, *, authority=None, capture_failures=
                 failure_capture = ({'state': 'unavailable', 'reason': 'read_unavailable'}, None)
             finally:
                 capturing_failure = False
+            if 'result' in locals():
+                details, _ = failure_capture
+                for field in ('failureStep', 'failureCandidateCount'):
+                    if field in result:
+                        details[field] = result[field]
         cleaning_up = True
         deadline = time.monotonic() + 12
         trace.emit("cleanup", "begin")

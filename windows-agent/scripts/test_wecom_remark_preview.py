@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 import unittest
+from unittest.mock import patch
 import wecom_invite_preview as w
 import wecom_remark_preview as r
 from test_wecom_invite_preview import HOME, PHONE, OTHER, PATH, PROFILE, PREVIEW, Poco, frame, text
@@ -15,6 +16,18 @@ def remark(name='', description='添加更多备注信息'):
                  w.Node('android.widget.EditText', name='android.widget.EditText', text=PHONE),
                  w.Node('android.widget.EditText', name='android.widget.EditText', text='添加电话号码'),
                  w.Node('android.widget.EditText', name=r.DESCRIPTION_ID, text=description))
+
+
+OBSERVED_200_REMARK_BACK = w.Node('android.widget.TextView', name=w.PACKAGE + ':id/o6e',
+                                  position=(.061, .070), size=(.122, .060))
+
+
+def observed_200_remark_page(page):
+    names = {r.NAME_ID: w.PACKAGE + ':id/d6g', r.DESCRIPTION_ID: w.PACKAGE + ':id/d51',
+             w.PACKAGE + ':id/d_f': w.PACKAGE + ':id/dfc'}
+    return replace(page, nodes=tuple(OBSERVED_200_REMARK_BACK if node.name == r.BACK_ID
+                   else replace(node, name=names[node.name]) if node.name in names else node
+                   for node in page.nodes))
 
 
 def scenario(name='', description='添加更多备注信息', requested_name=r.DEFAULT_REMARK, requested_description=r.DEFAULT_DESCRIPTION):
@@ -52,6 +65,32 @@ def run(driver,**kwargs):
 
 
 class RemarkFlowTests(unittest.TestCase):
+    def test_observed_200_back_exits_verified_remark_once(self):
+        device = Driver()
+        device.pages = [observed_200_remark_page(page) for page in device.pages]
+        result = run(device, require_remark_phone=True)
+        self.assertTrue(result['readyToSend'])
+        self.assertTrue(result['remarkPhoneSet'])
+        self.assertEqual(result['remarkSaveStatus'], 'confirmed')
+        self.assertEqual(device.calls, device.expected_actions)
+
+    def test_observed_200_back_requires_exact_layout_role_and_uniqueness(self):
+        page = observed_200_remark_page(remark())
+        back = OBSERVED_200_REMARK_BACK
+        for index, nodes in enumerate((
+                replace(remark(), nodes=tuple(back if n.name == r.BACK_ID else n
+                                             for n in remark().nodes)).nodes,
+                tuple(replace(n, position=(.9, .070)) if n == back else n for n in page.nodes),
+                tuple(replace(n, desc='保存') if n == back else n for n in page.nodes),
+                tuple(replace(n, enabled=False) if n == back else n for n in page.nodes),
+                page.nodes + (replace(back, position=(.068, .070)),),
+                page.nodes + (replace(back, name=w.PACKAGE + ':id/o6d'),))):
+            candidate = replace(page, nodes=nodes)
+            with self.subTest(index=index):
+                with self.assertRaises(w.StopPreview):
+                    r.resolve_remark('close_remark', candidate, PHONE,
+                                     r.RemarkContext(r.values(candidate)))
+
     def test_v2156a_layout_matches_phone_and_closes_using_observed_button(self):
         mapping = {r.NAME_ID: w.PACKAGE + ':id/d6g', r.DESCRIPTION_ID: w.PACKAGE + ':id/d51',
                    r.BACK_ID: w.PACKAGE + ':id/o6d', w.PACKAGE + ':id/d_f': w.PACKAGE + ':id/dfc'}
@@ -249,6 +288,36 @@ class RemarkFlowTests(unittest.TestCase):
 
 
 class RemarkAdapterTests(unittest.TestCase):
+    def test_same_verified_202_form_can_settle_after_a_non_overlapping_page_change(self):
+        names = {r.NAME_ID: w.PACKAGE + ':id/d67', r.DESCRIPTION_ID: w.PACKAGE + ':id/d4r',
+                 r.BACK_ID: w.PACKAGE + ':id/o62', w.PACKAGE + ':id/d_f': w.PACKAGE + ':id/df3'}
+        original = remark()
+        screen = replace(original, nodes=tuple(replace(n, name=names.get(n.name, n.name))
+                                               for n in original.nodes))
+        p = Poco(screen)
+        d = r.PocoRemarkDriver(p, lambda: w.PACKAGE, lambda: True)
+        expected = d.snapshot()
+        p.screen = replace(screen, nodes=screen.nodes + (text('synthetic transition', position=(.91, .025)),))
+        context = r.RemarkContext(r.values(expected), value=r.DEFAULT_REMARK)
+        with patch.object(r.time, 'sleep'):
+            d.apply('fill_remark', expected, PHONE, context=context)
+        self.assertEqual(p.effects, [('input', r.DEFAULT_REMARK)])
+
+    def test_reobserving_remark_never_accepts_new_field_values_or_an_obscured_control(self):
+        saved = remark(r.DEFAULT_REMARK, r.DEFAULT_DESCRIPTION)
+        for live in (remark('different text', r.DEFAULT_DESCRIPTION),
+                     replace(saved, nodes=saved.nodes + (text('synthetic overlay', position=(.5, .5)),)),
+                     replace(saved, nodes=tuple(replace(n, text=OTHER) if n.text == PHONE else n
+                                                for n in saved.nodes))):
+            with self.subTest(number_of_nodes=len(live.nodes)):
+                p = Poco(saved)
+                d = r.PocoRemarkDriver(p, lambda: w.PACKAGE, lambda: True)
+                expected = d.snapshot()
+                p.screen = live
+                with patch.object(r.time, 'sleep'), self.assertRaises(w.StopPreview):
+                    d.apply('save_remark', expected, PHONE, context=r.RemarkContext(r.values(expected)))
+                self.assertEqual(p.effects, [])
+
     def test_actual_adapter_full_flow_with_synthetic_poco(self):
         for name,desc in [(r.DEFAULT_REMARK,r.DEFAULT_DESCRIPTION),('客户甲😀','渠道A\n联调备注')]:
             pages,actions=scenario(requested_name=name,requested_description=desc)

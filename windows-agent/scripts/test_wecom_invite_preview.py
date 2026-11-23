@@ -29,6 +29,8 @@ ADD = frame("添加客户", "面对面添加", "搜索手机号添加")
 EMPTY = frame(w.Node("android.widget.EditText", name="phone_input", text="手机号"))
 TYPED = frame(w.Node("android.widget.EditText", name="phone_input", text=PHONE),
               "网络查找手机/邮箱：" + PHONE)
+OBSERVED_200_SEARCH_EDITOR = w.Node("android.widget.SearchView", name=w.PACKAGE + ":id/m0s",
+                                   text="手机号", position=(.578, .07), size=(.844, .028))
 PROFILE = frame("个人信息", "设置备注和描述", "电话", PHONE, "添加为联系人")
 PREVIEW = frame("测试企业", "测试成员", "测试邀请文案", "发送添加邀请")
 DUAL_PROFILE = frame("个人信息", w.DUAL_ACCOUNT_HINT,
@@ -36,6 +38,11 @@ DUAL_PROFILE = frame("个人信息", w.DUAL_ACCOUNT_HINT,
                      w.Node("android.widget.ImageView", name=w.PACKAGE + ":id/dz_", position=(.12, .23)),
                      text("测试企业微信", name=w.PACKAGE + ":id/dzg", position=(.5, .33)),
                      w.Node("android.widget.ImageView", name=w.PACKAGE + ":id/dzh", position=(.12, .34)))
+DUAL_PROFILE_200 = frame("个人信息", w.DUAL_ACCOUNT_HINT,
+                         text("测试微信", name=w.PACKAGE + ":id/dzi", position=(.59, .226)),
+                         w.Node("android.widget.ImageView", name=w.PACKAGE + ":id/dzj", position=(.12, .227)),
+                         text("测试企业微信", name=w.PACKAGE + ":id/dzq", position=(.46, .324)),
+                         w.Node("android.widget.ImageView", name=w.PACKAGE + ":id/dzr", position=(.12, .329)))
 PATH = [HOME, MENU, ADD, EMPTY, TYPED, PROFILE, PREVIEW]
 ACTIONS = ["open_menu", "open_add", "open_search", "enter_phone", "search", "open_preview"]
 
@@ -65,6 +72,40 @@ def run(device, **kwargs):
 
 
 class PreviewFlowTests(unittest.TestCase):
+    def test_observed_200_dual_layout_resolves_only_the_upper_personal_row(self):
+        actual = w.resolve_action("open_personal_wechat", DUAL_PROFILE_200, PHONE)
+        self.assertEqual(actual.name, w.PACKAGE + ":id/dzi")
+
+    def test_observed_200_dual_layout_rejects_missing_mixed_duplicate_and_crossed_rows(self):
+        heading, hint, personal, personal_icon, enterprise, enterprise_icon = DUAL_PROFILE_200.nodes
+        for options in ((personal, personal_icon, enterprise),
+                        (personal, DUAL_PROFILE.nodes[3], enterprise, enterprise_icon),
+                        (personal, personal, personal_icon, enterprise, enterprise_icon),
+                        (personal, replace(personal_icon, position=(.12, .33)), enterprise, enterprise_icon),
+                        (replace(personal, position=(.59, .324)), replace(personal_icon, position=(.12, .324)),
+                         replace(enterprise, position=(.46, .226)), replace(enterprise_icon, position=(.12, .227)))):
+            with self.subTest(count=len(options)):
+                with self.assertRaisesRegex(w.StopPreview, "dual_wechat_entry_unverified"):
+                    w.resolve_action("open_personal_wechat", frame(heading, hint, *options), PHONE)
+
+    def test_observed_200_search_view_proceeds_from_empty_field_to_exact_search(self):
+        empty = frame(OBSERVED_200_SEARCH_EDITOR)
+        typed = frame(replace(OBSERVED_200_SEARCH_EDITOR, text=PHONE), TYPED.nodes[1])
+        device = Device([*PATH[:3], empty, typed, *PATH[5:]])
+        self.assertEqual(run(device)["status"], "ready_before_send")
+        self.assertEqual(device.calls, ACTIONS)
+
+    def test_similar_search_views_and_unexpected_values_remain_blocked(self):
+        observed = OBSERVED_200_SEARCH_EDITOR
+        for field in (replace(observed, name=w.PACKAGE + ":id/m0t"),
+                      replace(observed, name="com.other.app:id/m0s"),
+                      replace(observed, enabled=False),
+                      replace(observed, text=OTHER)):
+            with self.subTest(field=field):
+                device = Device([*PATH[:3], frame(field)])
+                self.assertEqual(run(device)["status"], "stopped")
+                self.assertEqual(device.calls, ACTIONS[:3])
+
     def test_dual_result_opens_personal_wechat_after_search_and_verifies_detail(self):
         class DualDevice(Device):
             def apply(self, action, expected, phone, check_budget):
@@ -255,6 +296,42 @@ class PreviewFlowTests(unittest.TestCase):
         self.assertEqual(run(device)["code"], "not_found")
         self.assertEqual(device.calls, ACTIONS[:5])
 
+    def test_timed_out_search_notice_is_not_a_confirmed_negative(self):
+        class ReadRecovered(Device):
+            recovered_read_timeouts = 0
+
+            def snapshot(self):
+                if self.index == 5:
+                    self.recovered_read_timeouts = 1
+                return super().snapshot()
+
+        device = ReadRecovered(PATH[:5] + [frame("该用户不存在")])
+        result = run(device)
+        self.assertEqual(result["code"], "wecom_search_result_unconfirmed")
+        self.assertEqual(result["failureStep"], "read_search_result")
+        self.assertEqual(device.calls, ACTIONS[:5])
+
+    def test_no_match_notice_with_another_query_or_loading_is_unconfirmed(self):
+        for extra in (text("查找中"), replace(TYPED.nodes[0], text=OTHER)):
+            device = Device(PATH[:5] + [frame("未找到相关用户", extra)])
+            self.assertEqual(run(device)["code"], "wecom_search_result_unconfirmed")
+            self.assertEqual(device.calls, ACTIONS[:5])
+
+    def test_single_no_match_frame_and_partial_profile_can_settle(self):
+        class SettlingProfile(Device):
+            pending = iter((frame("未找到相关用户"), frame("个人信息")))
+
+            def snapshot(self):
+                if self.index == 5:
+                    page = next(self.pending, None)
+                    if page is not None:
+                        return page
+                return super().snapshot()
+
+        device = SettlingProfile()
+        self.assertEqual(run(device)["code"], "stopped_before_send")
+        self.assertEqual(device.calls, ACTIONS)
+
     def test_wrong_profile_number_stops_without_add(self):
         device = Device(PATH[:5] + [frame("个人信息", "设置备注和描述", OTHER, "添加为联系人")])
         self.assertEqual(run(device)["code"], "profile_phone_mismatch")
@@ -373,11 +450,36 @@ class PreviewFlowTests(unittest.TestCase):
             self.assertFalse(w.is_system_status_indicator(other))
 
     def test_duplicate_search_rows_or_editors_fail_closed(self):
-        for extra in (text("网络查找手机/邮箱：" + PHONE, name="duplicate"),
-                      w.Node("android.widget.EditText", text=PHONE, name="duplicate")):
+        for extra, step in ((text("网络查找手机/邮箱：" + PHONE, name="duplicate"), "submit_phone_search"),
+                            (w.Node("android.widget.EditText", text=PHONE, name="duplicate"), "phone_input")):
             device = Device(PATH[:4] + [replace(TYPED, nodes=TYPED.nodes + (extra,))])
-            self.assertEqual(run(device)["code"], "ambiguous_or_missing_element")
+            result = run(device)
+            self.assertEqual(result["code"], "ambiguous_or_missing_element")
+            self.assertEqual(result["failureStep"], step)
+            self.assertEqual(result["failureCandidateCount"], 2)
             self.assertNotIn("search", device.calls)
+
+    def test_transient_missing_or_duplicate_network_row_only_rereads(self):
+        row = TYPED.nodes[1]
+
+        class SettlingSearch(Device):
+            pending = iter((replace(TYPED, nodes=TYPED.nodes[:1]),
+                            replace(TYPED, nodes=TYPED.nodes + (replace(row, name="duplicate"),))))
+
+            def snapshot(self):
+                if self.index == 4:
+                    page = next(self.pending, None)
+                    if page is not None:
+                        return page
+                return super().snapshot()
+
+        device = SettlingSearch()
+        self.assertEqual(run(device)["code"], "stopped_before_send")
+        self.assertEqual(device.calls, ACTIONS)
+        missing = Device(PATH[:4] + [replace(TYPED, nodes=TYPED.nodes[:1])])
+        result = run(missing)
+        self.assertEqual((result["failureStep"], result["failureCandidateCount"]), ("submit_phone_search", 0))
+        self.assertEqual(missing.calls, ACTIONS[:4])
 
     def test_foreground_changed_at_every_step(self):
         for i in range(len(PATH)):
