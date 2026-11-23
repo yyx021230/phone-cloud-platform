@@ -70,11 +70,23 @@ def phase(name, seconds=None, timeout_code="preview_phase_timeout"):
 
 DEVICES = json.loads(Path(__file__).with_name("wecom_preview_devices.json").read_text())
 
+def device_profile(value):
+    if value.get('runtimeMain') is True:
+        return {'serial': value.get('serial'), 'defaultAppSlot': 'main', 'appSlots': {'main': 0},
+                'rpcSession': 'loopback_v1', 'elementInput': 'adb_v1'}
+    return DEVICES.get(value.get('deviceNumber'))
+
 def validate_config(value):
     allowed = {"taskId", "deviceId", "serial", "deviceNumber", "androidUser", "phoneNumber",
                "previewOnly", "agentId", "serverBaseUrl", "agentToken"}
-    if not isinstance(value, dict) or not allowed <= set(value) or set(value) - allowed - {"appSlot", "remarkName", "description", "mode", "claimDirectory", "physicalCleanup", "causalLease", "requireRemarkPhone", "reusePoco"}:
+    if not isinstance(value, dict) or not allowed <= set(value) or set(value) - allowed - {"appSlot", "remarkName", "description", "mode", "claimDirectory", "physicalCleanup", "causalLease", "requireRemarkPhone", "reusePoco", "runtimeMain"}:
         raise SafeStop("invalid_preview_config")
+    if 'runtimeMain' in value and (
+            value['runtimeMain'] is not True or 'physicalCleanup' not in value or
+            not isinstance(value.get('deviceNumber'), str) or not re.fullmatch(r'[1-9]\d{0,2}', value['deviceNumber']) or
+            not isinstance(value.get('serial'), str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', value['serial']) or
+            value.get('appSlot') != 'main'):
+        raise SafeStop('invalid_wecom_runtime_binding')
     if 'reusePoco' in value and (value['reusePoco'] is not True or 'physicalCleanup' not in value
                                 or value.get('requireRemarkPhone') is not True):
         raise SafeStop('invalid_preview_config')
@@ -85,7 +97,7 @@ def validate_config(value):
         raise SafeStop("invalid_preview_config")
     if mode == "send" and (not isinstance(value.get("claimDirectory"), str) or not value['claimDirectory']):
         raise SafeStop("missing_invitation_claim_directory")
-    entry = DEVICES.get(value.get("deviceNumber"))
+    entry = device_profile(value)
     slot = value.get("appSlot", entry["defaultAppSlot"] if entry else None)
     if (not entry or not isinstance(slot, str) or slot not in entry["appSlots"]
         or type(value.get("androidUser")) is not int or value["androidUser"] != entry["appSlots"][slot]
@@ -767,7 +779,7 @@ def run_host(value, diagnostic_stream=None, *, authority=None, capture_failures=
                     observer=getattr(external_authority,'observe_rpc_failure',None)
                     if observer is not None:observer(dict(trace.transport_failure),dict(resource_state))
                 client=u.AndroidRpcClient("http://127.0.0.1:"+str(ports[1])); client.set_timeout(3)
-                if DEVICES[config['deviceNumber']].get('rpcSession') == 'loopback_v1':
+                if device_profile(config).get('rpcSession') == 'loopback_v1':
                     from wecom_rpc_session import LocalRpcSession
                     rpc_session=LocalRpcSession(client)
                 bound_rpc_transport(client,6,on_error=rpc_failed)
@@ -787,7 +799,7 @@ def run_host(value, diagnostic_stream=None, *, authority=None, capture_failures=
                 remote=client.remote("poco-uiautomation-framework")
                 agent=u.PocoAgent(u.RemotePocoHierarchy(remote.dumper,remote.selector,remote.attributor),remote.inputer,u.ScreenWrapper(remote.screen),None)
                 poco=u.Poco(agent,**w.PREVIEW_POCO_OPTIONS)
-                if DEVICES[config['deviceNumber']].get('elementInput') == 'adb_v1':
+                if device_profile(config).get('elementInput') == 'adb_v1':
                     from wecom_element_input import ElementAdbInput
                     def authorize_element_tap():
                         budget()

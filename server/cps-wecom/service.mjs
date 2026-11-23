@@ -22,6 +22,13 @@ function sameDispatch(prior,input,hash) {
   return prior.fingerprint===fingerprint(original);
 }
 
+function sameMember(current, lead) {
+  return current && current.enabled !== false && current.bindingVerified === true &&
+    current.deviceNumber === lead.target.deviceNumber && current.appSlot === lead.target.appSlot &&
+    current.wecom_phone === lead.target.wecom_phone &&
+    MEMBER_ID_FIELDS.every(key => current[key] === undefined || current[key] === (lead.input[key] ?? lead.target[key]));
+}
+
 export function createService({store,clients,platform,fetchImpl=fetch,clock=Date.now,nonce=()=>randomBytes(16).toString('hex'),maxCallbackAttempts=5}={}) {
   if(!Number.isInteger(maxCallbackAttempts)||maxCallbackAttempts<1||maxCallbackAttempts>10||!['preview','send'].includes(platform.mode))throw Error('cps_service_config_invalid');
   const ready=store.transact(s=>{if(s.executionMode!==null&&s.executionMode!==platform.mode)throw Error('cps_journal_mode_changed');s.executionMode=platform.mode;});
@@ -38,6 +45,32 @@ export function createService({store,clients,platform,fetchImpl=fetch,clock=Date
   function matchedDevice(inventory,target) {
     const rows=inventory.devices.filter(d=>d.deviceNumber===target.deviceNumber);
     return rows.length===1?rows[0]:null;
+  }
+  function currentMembers(client, inventory) {
+    // Runtime bindings belong only to the installation's one phone-routed CPS
+    // client. Task and callback identity stay in the original journal.
+    if (!Array.isArray(inventory.bindings) || !inventory.bindings.length) return client.members;
+    const overridden = new Set(inventory.bindings.map(row => row.deviceNumber));
+    const members = new Map([...client.members].filter(([, member]) =>
+      member.appSlot !== "main" || !overridden.has(member.deviceNumber)));
+    if (clients.size !== 1 || !client.phoneRouting) return members;
+    const originalMain = new Map([...client.members.values()].filter(member => member.appSlot === "main")
+      .map(member => [member.deviceNumber, member]));
+    const ambiguous = new Set();
+    for (const row of inventory.bindings) {
+      const entry = { ...originalMain.get(row.deviceNumber), deviceNumber: row.deviceNumber, appSlot: "main", runtimeBinding: true,
+        wecom_phone: row.wecomPhone, wecom_name: row.wecomName, enabled: row.enabled, bindingVerified: true };
+      const key = memberKey(entry);
+      if (ambiguous.has(key)) continue;
+      if (!members.has(key)) members.set(key, entry);
+      else if (entry.enabled !== false) {
+        // Do not silently send through the old phone when two active slots
+        // claim the same account. Already admitted leads are reconciled separately.
+        members.delete(key);
+        ambiguous.add(key);
+      }
+    }
+    return members;
   }
   async function consume(client,body) {
     const digest=createHash('sha256').update(JSON.stringify([client.appId,body.nonce])).digest('hex');
@@ -79,14 +112,15 @@ export function createService({store,clients,platform,fetchImpl=fetch,clock=Date
     if(old){if(!sameDispatch(old,input,hash))throw failure(2003,'同一lead_id的业务参数发生变化');return response(true,200,'已接收');}
     if(client.phoneRouting&&!input.wecom_phone)throw failure(2003,'请传企微登录手机号wecom_phone，phone为客户手机号');
     remarkName(input); // Reject >20 before acknowledging or reserving a phone.
-    const target=client.members.get(memberKey(input));
+    const inventory=await platform.inventory();
+    const target=currentMembers(client,inventory).get(memberKey(input));
     if(!target)throw failure(2003,reasons.member_not_configured);
     if(input.wecom_phone&&MEMBER_ID_FIELDS.some(k=>input[k]!==undefined&&target[k]!==undefined&&target[k]!==input[k]))throw failure(2003,'企微登录手机号与配置的企业或成员ID不一致');
     const recipientKey=recipientIdentity(input),physicalKey=physicalRecipientIdentity(input,target);
     const legacyInput={phone:input.phone,wecom_userid:input.wecom_userid??target.wecom_userid,wecom_corp_id:input.wecom_corp_id??target.wecom_corp_id};
     const legacyKey=MEMBER_ID_FIELDS.every(k=>legacyInput[k]!==undefined)?recipientIdentity(legacyInput):undefined;
     rejectPriorRecipient(snapshot,recipientKey,physicalKey,legacyKey,input,target);
-    const inventory=await platform.inventory(),row=matchedDevice(inventory,target);
+    const row=matchedDevice(inventory,target);
     const unavailable=targetReason(row,target,store.snapshot());
     if(unavailable)throw failure(2003,reasons[unavailable]);
     if(inventory.capacity.remaining<=0)throw failure(2003,'平台企微执行容量已满，请稍后按原lead_id重试');
@@ -107,10 +141,10 @@ export function createService({store,clients,platform,fetchImpl=fetch,clock=Date
   }
   async function devices(client,body) {
     if(Object.keys(body).some(k=>!AUTH_FIELDS.has(k)&&k!=='online_only')||body.online_only!==undefined&&typeof body.online_only!=='boolean')throw failure(2003,'设备查询参数错误');
-    const v=await platform.inventory(),state=store.snapshot();
-    const visible=v.devices.filter(d=>client.allDeviceStatus||[...client.members.values()].some(m=>m.deviceNumber===d.deviceNumber));
+    const v=await platform.inventory(),state=store.snapshot(),members=[...currentMembers(client,v).values()];
+    const visible=v.devices.filter(d=>client.allDeviceStatus||members.some(m=>m.deviceNumber===d.deviceNumber));
     const rows=visible.filter(d=>body.online_only!==true||d.online===true).map(d=>{
-      const accounts=[...client.members.values()].filter(m=>m.deviceNumber===d.deviceNumber).map(m=>{
+      const accounts=members.filter(m=>m.deviceNumber===d.deviceNumber).map(m=>{
         const reason=targetReason(d,m,state);
         return {app_slot:m.appSlot,binding_verified:m.bindingVerified===true,enabled:m.enabled!==false,...(m.wecom_phone?{wecom_phone:m.wecom_phone}:{}),wecom_name:m.wecom_name??null,wecom_corp_id:m.wecom_corp_id,wecom_userid:m.wecom_userid,available:reason==='',unavailable_reason:reason};
       });
@@ -184,20 +218,24 @@ export function createService({store,clients,platform,fetchImpl=fetch,clock=Date
   async function processLead(lead) {
     const client=clients.get(lead.appId);if(!client)return update(lead,r=>{r.stage='needs_attention';r.error='client_configuration_unavailable';});
     if(['callback_pending','callback_inflight'].includes(lead.stage))return callback(lead,client);
-    const current=client.members.get(memberKey(lead.input));
-    if(!current||current.enabled===false||current.bindingVerified!==true||current.deviceNumber!==lead.target.deviceNumber||current.appSlot!==lead.target.appSlot||current.wecom_phone!==lead.target.wecom_phone
-      ||MEMBER_ID_FIELDS.some(k=>current[k]!==undefined&&current[k]!==(lead.input[k]??lead.target[k])))return update(lead,r=>{r.stage='needs_attention';r.error='member_mapping_changed';});
     if(lead.stage==='queued') {
       const inv=await platform.inventory(),row=matchedDevice(inv,lead.target);
+      const current=currentMembers(client,inv).get(memberKey(lead.input));
+      if(!sameMember(current,lead)) {
+        return update(lead,(r,s)=>{r.stage='needs_attention';r.error='member_mapping_changed';recipient(r,s,'not_sent');});
+      }
       if(row?.deviceId&&row.deviceId!==lead.deviceId)return update(lead,r=>{r.stage='needs_attention';r.error='physical_device_mapping_changed';});
       const reason=targetReason(row,lead.target,store.snapshot());
       if(reason==='member_rate_limited')return update(lead,r=>{r.stage='needs_attention';r.error=reason;});
       if(reason||inv.capacity.remaining<=0)return update(lead,r=>{r.nextAt=clock()+5000;r.error=reason||'platform_capacity_full';});
       await update(lead,(r,s)=>{r.stage='dispatching';r.dispatchStartedAt=clock();recipient(r,s,'submission_unknown');});
       try {
-        const job=await platform.submit(lead);
+        const job=await platform.submit(lead,inv.revision);
         await update(lead,r=>{r.jobId=job.jobId;r.stage='submitted';r.nextAt=clock();});return inspect(lead,job);
       }catch(error){return update(lead,(r,s)=>{r.stage=error.noAdmission===true?'queued':'reconcile';r.error=error.noAdmission===true?'platform_busy_not_admitted':'submission_outcome_unknown';r.nextAt=clock()+5000;recipient(r,s,error.noAdmission===true?'reserved':'submission_unknown');});}
+    }
+    if(lead.target.runtimeBinding!==true&&!sameMember(client.members.get(memberKey(lead.input)),lead)) {
+      return update(lead,r=>{r.stage='needs_attention';r.error='member_mapping_changed';});
     }
     const job=await platform.find(lead);if(job)return inspect(lead,job);
     return update(lead,(r,s)=>{r.stage='needs_attention';r.error='original_submission_not_found_no_replay';recipient(r,s,'unknown');});

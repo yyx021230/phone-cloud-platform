@@ -164,6 +164,18 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   const stopped=(await request("GET",`${route}/${clone.jobId}`,admin)).task;
   assert.equal(stopped.result.remarkSaveStatus,"unknown");assert.equal(stopped.result.code,"remark_persistence_unconfirmed");
   assert.equal(stopped.result.errorInfo.category,'result_unconfirmed');assert.equal(stopped.result.errorInfo.outcomeUnconfirmed,true);
+  const adminTasks = "/api/v1/admin/wecom/tasks";
+  await request("GET", adminTasks, user, undefined, 401);
+  await request("GET", adminTasks + "/" + clone.jobId, user, undefined, 401);
+  const adminHistory = await request("GET", adminTasks + "?deviceNumber=155&state=needs_review", admin);
+  assert.deepEqual(adminHistory.tasks.map(task => task.jobId), [clone.jobId]);
+  assert.equal(adminHistory.tasks[0].customerPhone, "138****8000");
+  assert.equal(adminHistory.tasks[0].screenshot, undefined);
+  const adminDetail = await request("GET", adminTasks + "/" + clone.jobId, admin);
+  assert.match(adminDetail.failureSummary, /客户资料核验通过 否/);
+  assert.equal(adminDetail.errorInfo.category, "result_unconfirmed");
+  assert.equal(adminDetail.deviceId, undefined);
+  assert.deepEqual(Buffer.from(await (await fetch(base + adminDetail.screenshot.url)).arrayBuffer()), image);
   const locks=(await request("GET","/api/v1/device-locks",admin)).locks;
   assert.equal(locks.filter(l=>l.status==="active"&&l.lockType==="wecom_customer_preview").length,0);
   const mainInput={...cloneInput,appSlot:"main",requestId:"request_same_phone_main"};
@@ -366,9 +378,9 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   // Reimplement only the public document's signing steps, not server.signature.
   const callerSign=body=>createHash('sha256').update(Object.keys(body).filter(k=>k!=='sign'&&body[k]!==null&&body[k]!=='').sort().map(k=>k+'='+String(body[k])).join('&')+'&secret='+singleSecret,'utf8').digest('hex');
   const exchange=[],docPaths={devices:'/api/v1/lead/devices/query',dispatch:'/api/v1/lead/dispatch'};
-  const documentCall=async(endpoint,input)=>{
+  const documentCall=async(endpoint,input,bridge=cpsServer)=>{
     const body={...input,app_id:'fixture_single_main',timestamp:Date.now(),nonce:randomBytes(16).toString('hex')};body.sign=callerSign(body);
-    const response=await fetch('http://127.0.0.1:'+cpsServer.address().port+endpoint,{method:'POST',headers:{'content-type':'application/json; charset=utf-8'},body:JSON.stringify(body)});
+    const response=await fetch('http://127.0.0.1:'+bridge.address().port+endpoint,{method:'POST',headers:{'content-type':'application/json; charset=utf-8'},body:JSON.stringify(body)});
     const result=await response.json();assert.equal(response.status,200);exchange.push({endpoint,code:result.code,success:result.success});return result;
   };
   const all=(await documentCall(docPaths.devices,{online_only:false})).result;
@@ -399,6 +411,8 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   cpsNow+=2001;await cpsService.tick();await cpsService.tick();
   const ownCallbacks=()=>callbackRows.filter(r=>r.app_id==='fixture_single_main');assert.equal(ownCallbacks().length,3);
   assert.equal(ownLeads().find(l=>l.leadId==='1000200').stage,'callback_pending');
+  const sentInAdmin = (await request("GET", "/api/v1/admin/wecom/tasks?reference=1000200", admin)).tasks;
+  assert.deepEqual(sentInAdmin.map(task => [task.leadId, task.state]), [["1000200", "sent"]]);
   cpsNow+=5000;await cpsService.tick();assert.equal(ownCallbacks().length,4);assert.ok(ownLeads().every(l=>l.stage==='completed'));
   const retryCallbacks=ownCallbacks().filter(r=>String(r.lead_id)==='1000200');assert.equal(retryCallbacks.length,2);assert.notEqual(retryCallbacks[0].nonce,retryCallbacks[1].nonce);
   for(const callback of ownCallbacks())assert.equal(callerSign(callback),callback.sign);
@@ -436,5 +450,72 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   assert.equal((await request('GET', cpsPoll, agent)).task, null, 'readiness proof never replays the original lead');
   assert.deepEqual((await request('GET','/api/v1/device-locks',admin)).locks.filter(l=>l.deviceId==='adb:'+pool['59'].serial&&l.status==='active'),locksBefore);
   t.diagnostic(JSON.stringify({contract:'CPS-v0.4-single-account',exchanges:exchange,executionAccounts:3,physicalTasks:4,mainAndroidUser:0,duplicateDispatchReused:true,callbackAttempts:4,callback500RetriedOnlyNotification:true,ordinaryFailurePreserved:true,phoneReleasedAfterFailure:true,lookupLockPreserved:true,syntheticAgent:true,realInvitations:0}));
+
+  const bindingPath = '/api/v1/wecom/device-bindings';
+  await request('GET',bindingPath,user,undefined,401);
+  await request('POST','/api/v1/windows-agents/fixture-agent/devices/sync',agent,{
+    agent:{agentId:'fixture-agent'},devices:[...Object.values(pool).map(d=>({adbSerial:d.serial,state:'device',model:'Fixture'})),
+      {adbSerial:'fixture-extra',state:'device',model:'Fixture'}]
+  });
+  await request('PUT','/api/v1/devices/adb%3Afixture-extra',admin,{listingStatus:'listed',deviceName:'203'});
+  const beforeBinding=(await request('GET',bindingPath,admin)).revision;
+  const newAccount={revision:beforeBinding,enabled:true,wecomPhone:'19900000203',wecomName:'测试主号'};
+  await request('PUT',bindingPath+'/203',user,newAccount,401);
+  const enabled=await request('PUT',bindingPath+'/203',admin,newAccount);
+  await request('PUT',bindingPath+'/203',admin,newAccount,409);
+  const mainInput={...input,deviceId:'adb:fixture-extra',appSlot:'main',requestId:'new_runtime_binding'};
+  assert.equal((await request('POST',route,admin,mainInput,409)).error,'wecom_runtime_binding_agent_required');
+
+  const runtimeDir=await fs.mkdtemp(path.join(os.tmpdir(),'cps-runtime-bindings-'));
+  const runtimeStore=await createStore({file:path.join(runtimeDir,'journal.json')});
+  const runtimeCps=createService({store:runtimeStore,clients:new Map([['fixture_single_main',clients.get('fixture_single_main')]]),
+    platform:createPlatform({baseUrl:base,token:admin,mode:'send'}),clock:()=>cpsNow});
+  const runtimeBridge=createHttpServer(runtimeCps);
+  await listen(runtimeBridge);
+  t.after(async()=>{runtimeBridge.closeAllConnections();await new Promise(resolve=>runtimeBridge.close(resolve));await runtimeCps.close();await fs.rm(runtimeDir,{recursive:true,force:true});});
+  const runtimePoll=cpsPoll+'&wecomRuntimeMain=v1';
+  await request('GET',runtimePoll,agent);
+  const runtimeCall=(endpoint,body)=>documentCall(endpoint,body,runtimeBridge);
+  const list=(await runtimeCall(docPaths.devices,{})).result;
+  const dynamic=list.devices.find(d=>d.device_number==='203');
+  assert.deepEqual(dynamic.accounts.map(a=>[a.wecom_phone,a.wecom_name,a.app_slot,a.available]),
+    [[newAccount.wecomPhone,newAccount.wecomName,'main',true]]);
+  const multiClientList=(await documentCall(docPaths.devices,{})).result;
+  assert.deepEqual(multiClientList.devices.find(d=>d.device_number==='203').accounts,[]);
+  assert.equal(list.capacity.limit,3);
+  assert.equal((await request('POST',route,admin,{...mainInput,configurationRevision:beforeBinding},409)).error,'wecom_configuration_changed');
+  assert.equal((await request('POST',route,admin,{...mainInput,requireRemarkPhone:true},409)).error,'wecom_configuration_changed');
+  const runtimeLead={lead_id:1000400,phone:'19900000400',wecom_phone:newAccount.wecomPhone};
+  assert.equal((await runtimeCall(docPaths.dispatch,runtimeLead)).success,true);
+  await runtimeCps.tick();
+  assert.equal((await request('GET',cpsPoll,agent)).task,null,'old Agent cannot claim a new dynamic binding');
+  const pickedRuntime=(await request('GET',runtimePoll,agent)).task;
+  assert.equal(pickedRuntime.payload.runtimeMain,true);
+  assert.equal(pickedRuntime.payload.deviceNumber,'203');
+  assert.equal(pickedRuntime.payload.androidUser,0);
+  const runtimeLease='/api/v1/windows-agents/fixture-agent/wecom-preview-tasks/'+pickedRuntime.taskId+'/lease';
+  assert.equal((await request('GET',runtimeLease,agent)).valid,true);
+  assert.equal((await request('PUT',bindingPath+'/203',admin,{revision:enabled.revision,enabled:true,
+    wecomPhone:'19900000204',wecomName:'另一个号'},409)).error,'wecom_device_busy');
+  const paused=await request('PUT',bindingPath+'/203',admin,{revision:enabled.revision,enabled:false});
+  assert.equal((await request('GET',runtimeLease,agent)).valid,true,'a new revision does not revoke the accepted task');
+  await request('POST',route,admin,mainInput,403);
+  assert.equal((await runtimeCall(docPaths.dispatch,{...runtimeLead,lead_id:1000401})).success,false);
+  assert.equal((await runtimeCall(docPaths.dispatch,runtimeLead)).success,true,'idempotent retry retrieves original lead');
+  await request('POST',`/api/v1/windows-agent-tasks/${pickedRuntime.taskId}/status`,agent,{status:'failed',
+    result:{previewStatus:'blocked',previewCode:'already_contact',invitationSent:false,sendStatus:'not_attempted',remarkSaveStatus:'not_attempted'}});
+  cpsNow+=2001;await runtimeCps.tick();await runtimeCps.tick();
+  assert.equal(callbackRows.filter(row=>String(row.lead_id)==='1000400').length,1);
+  assert.equal(runtimeStore.snapshot().leads[0].stage,'completed');
+  const readPaused=(await runtimeCall(docPaths.devices,{})).result.devices.find(d=>d.device_number==='203');
+  assert.equal(readPaused.accounts[0].enabled,false);
+  assert.equal(readPaused.available,false);
+  await stop(); await start();
+  assert.deepEqual(await request('GET',bindingPath,admin),paused,'the exact disabled revision survives restart');
+  await request('GET',runtimePoll,agent);
+  const reenabled=await request('PUT',bindingPath+'/203',admin,{...newAccount,revision:paused.revision});
+  assert.ok(reenabled.bindings[0].enabled);
+  const reopened=(await runtimeCall(docPaths.devices,{})).result.devices.find(d=>d.device_number==='203');
+  assert.equal(reopened.available,true);
   }
 });

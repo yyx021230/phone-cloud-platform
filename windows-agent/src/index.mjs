@@ -1174,6 +1174,7 @@ async function pollTask() {
     params.set("xhsPublishDelivery", XHS_PUBLISH_DELIVERY_PROTOCOL);
     params.set("wecomPreview", "wecom-invitation-v4");
     params.set("wecomRemarkPhone", "verified-v1");
+    params.set("wecomRuntimeMain", "v1");
     params.set("wecomCleanupProtocol", "1");
     params.set("wecomCausalProtocol", "wecom-causal-v1");
     params.set("wecomWorkerExitProtocol", "1");

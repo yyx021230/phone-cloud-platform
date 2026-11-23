@@ -6,6 +6,7 @@
     <title>Phone Cloud Platform</title>
   <link rel="stylesheet" href="./styles.css?v=20261028-wecom-slots-rc3" />
   <link rel="stylesheet" href="./xhs-daily-admin.css?v=20261110" />
+  <link rel="stylesheet" href="./wecom-admin.css?v=20261123" />
   </head>
   <body class="booting">
     <div class="boot-loader" aria-label="正在加载 Phone Cloud">
@@ -66,6 +67,7 @@
         <button data-page-button="windows" type="button">Windows 管理器</button>
         <button data-page-button="devices" type="button">手机设备</button>
         <button data-page-button="lookup-admin" data-role-page="admin" type="button">查名字</button>
+        <button data-page-button="wecom-admin" data-role-page="admin" type="button">企微管理</button>
         <button data-page-button="sms" type="button">短信接收</button>
         <button data-page-button="xhs" type="button">小红书扫码</button>
         <span class="nav-section-label">系统维护</span>
@@ -117,6 +119,60 @@
       </header>
 
       <section class="page hidden" data-page="lookup-admin"><div id="lookupAdminHost"></div></section>
+      <section class="page hidden" data-page="wecom-admin">
+        <div class="wecom-admin" id="wecomAdminHost">
+          <div class="wa-metrics" id="wecomAdminMetrics" aria-label="企微设备和派单概况"></div>
+          <div class="wa-control-bar">
+            <div class="wa-tabs" aria-label="企微管理模块">
+              <button type="button" data-wecom-view="devices" aria-pressed="true">设备与白名单</button>
+              <button type="button" data-wecom-view="tasks" aria-pressed="false">任务记录</button>
+            </div>
+            <div class="wa-refresh"><span id="wecomAdminUpdated"></span><button class="ghost-button" id="wecomAdminRefresh" type="button">刷新</button></div>
+          </div>
+          <p class="wa-notice" id="wecomAdminNotice" role="status" hidden></p>
+          <section class="wa-section" data-wecom-panel="devices" aria-label="设备与白名单">
+            <div class="wa-tools">
+              <label>搜索设备 <input id="wecomDeviceSearch" type="search" placeholder="编号、昵称或登录手机号" autocomplete="off"></label>
+              <label>设备状态 <select id="wecomDeviceFilter"><option value="registered">企微设备</option><option value="available">可接单</option><option value="busy">占用中</option><option value="blocked">暂不可用</option><option value="all">全部库存</option></select></label>
+              <button id="wecomAdminAdd" class="wa-primary" type="button">配置企微手机</button>
+            </div>
+            <div class="wa-table-wrap">
+              <table><thead><tr><th scope="col">手机编号</th><th scope="col">企微账号</th><th scope="col">白名单</th><th scope="col">状态</th><th scope="col">当前占用 / 原因</th><th scope="col">操作</th></tr></thead>
+              <tbody id="wecomAdminDeviceRows"></tbody></table>
+            </div>
+            <p class="wa-count" id="wecomAdminDeviceCount"></p>
+          </section>
+          <section class="wa-section" data-wecom-panel="tasks" aria-label="任务记录" hidden>
+            <form class="wa-tools" id="wecomAdminTaskFilter">
+              <label>线索或任务 ID <input name="reference" type="search" placeholder="输入完整 ID" maxlength="100" autocomplete="off"></label>
+              <label>手机编号 <input name="deviceNumber" inputmode="numeric" maxlength="3" pattern="[1-9][0-9]{0,2}" autocomplete="off"></label>
+              <label>任务状态 <select name="state"><option value="">全部状态</option><option value="queued">排队中</option><option value="running">执行中</option><option value="sent">邀请已发送</option><option value="already_contact">已是好友</option><option value="previewed">预览完成</option><option value="needs_review">待核对</option><option value="failed">失败</option><option value="expired">超时</option><option value="cancelled">已取消</option></select></label>
+              <button class="wa-primary" type="submit">查询</button>
+            </form>
+            <div class="wa-table-wrap">
+              <table><thead><tr><th scope="col">提交时间</th><th scope="col">线索 / 任务</th><th scope="col">执行手机</th><th scope="col">客户手机号</th><th scope="col">结果</th><th scope="col">操作</th></tr></thead>
+              <tbody id="wecomAdminTaskRows"></tbody></table>
+            </div>
+            <div class="wa-paging"><span id="wecomAdminTaskPage"></span><button class="ghost-button" type="button" id="wecomAdminPrevious">上一页</button><button class="ghost-button" type="button" id="wecomAdminNext">下一页</button></div>
+          </section>
+          <dialog class="wa-dialog" id="wecomBindingsPanel" aria-labelledby="wecomBindingTitle">
+            <header><h2 id="wecomBindingTitle">配置企微手机</h2><button type="button" class="ghost-button" data-wecom-close>关闭</button></header>
+            <form id="wecomBindingsForm">
+              <div class="wa-fields">
+                <label>手机编号 <input name="deviceNumber" inputmode="numeric" pattern="[1-9][0-9]{0,2}" maxlength="3" autocomplete="off" required></label>
+                <label>企微登录手机号 <input name="wecomPhone" type="tel" inputmode="numeric" pattern="1[3-9][0-9]{9}" maxlength="11" autocomplete="off" required></label>
+                <label>企微昵称 <input name="wecomName" maxlength="80" autocomplete="off" required></label>
+              </div>
+              <p class="wa-notice" id="wecomBindingsStatus" role="status"></p>
+              <footer><button class="wa-primary" type="submit" value="enable" disabled>保存并启用</button><button class="ghost-button" type="submit" value="pause" formnovalidate disabled>停用接单</button></footer>
+            </form>
+          </dialog>
+          <dialog class="wa-dialog wa-detail" id="wecomAdminDetail" aria-labelledby="wecomDetailTitle">
+            <header><h2 id="wecomDetailTitle">企微任务详情</h2><button type="button" class="ghost-button" data-wecom-close>关闭</button></header>
+            <div id="wecomAdminDetailBody"></div>
+          </dialog>
+        </div>
+      </section>
       <section class="page hidden" data-page="xhs-daily-admin"><div id="xhsDailyAdminHost"></div></section>
       <section class="page" data-page="dashboard">
         <div id="overviewGrid" class="metric-grid"></div>
@@ -270,6 +326,7 @@
                   <div class="scan-board-head"><div><span class="scan-kicker">TASK HISTORY</span><h2>企微任务记录</h2><p>主应用和分身分别记录，同一台手机依次运行。</p></div><button id="userWecomRefresh" class="ghost-button" type="button">刷新</button></div>
                   <div id="userWecomTasks" class="stack scan-task-list" aria-live="polite"></div>
                   <p class="hint"><a href="/wecom-preview-api.md" target="_blank" rel="noopener noreferrer">接口说明</a></p>
+                  <button type="button" class="ghost-button" id="userWecomManage" hidden>打开企微管理</button>
                 </section>
                 <form id="userXhsTaskForm" class="panel action-rail-card scan-create-card" data-automation-module-panel="scan">
                   <div class="scan-create-hero">
@@ -980,6 +1037,6 @@
     </main>
 
     <script type="module" src="./vendor/screen-control.js?v=20260828-receiver-feedback-v1"></script>
-    <script type="module" src="./app.js?v=20261111-mainline-production-rc1"></script>
+    <script type="module" src="./app.js?v=20261123-wecom-bindings-console"></script>
   </body>
 </html>

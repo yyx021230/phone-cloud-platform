@@ -10,6 +10,8 @@ import { createLookupReaderCapabilities } from './lookup-reader-capabilities.mjs
 import {confirmedLookupStop} from "./lookup-stop-proof.mjs";
 import { sendInventorySyncResponse } from "./inventory-sync-response.mjs";
 import { WECOM_PREVIEW_KIND, WECOM_PREVIEW_DEVICES, previewTarget, previewSlots, previewJobSlot, previewJobRemarks, previewRemarkFingerprint, previewJobMode, previewOperationFingerprint, previewSendState, sameWecomRecipient, previewRequest, invitationRequest, holdInvitation, publicInvitation, publicWecomDevice, publicPreview, previewLease, createPreviewSubmissionGate } from "./wecom-preview.mjs";
+import { openWecomDeviceBindings } from "./wecom-device-bindings.mjs";
+import { listWecomAdminTasks, wecomAdminTaskDetail } from "./wecom-admin.mjs";
 import { spoolSnapshot, writeSpooledSnapshot, loadStreamedSnapshot } from './snapshot-stream.mjs';
 import {aiVisionConfig,createAiVisionReader} from './lookup-ai-vision.mjs';
 import {createLookupAiRecovery} from './lookup-ai-recovery.mjs';
@@ -431,6 +433,21 @@ if (releaseOrphanedScreenLocksAfterRestart()) {
 
 const wecomSubmissionGate = createPreviewSubmissionGate();
 const pendingWecomCommits = new Set();
+const wecomDeviceBindings = await openWecomDeviceBindings({
+  file: path.join(DATA_DIR, "wecom-device-bindings.json"),
+  legacy: WECOM_PREVIEW_DEVICES,
+  devices: () => state.devices,
+  bindingBusy: (number, serial, oldSerial) => state.automationJobs.some(job => job.kind === WECOM_PREVIEW_KIND &&
+    isActiveAutomationStatus(job.status) && (job.wecomDeviceNumber === number || job.adbSerial === serial || job.adbSerial === oldSerial))
+}).catch(() => {
+  console.error("WeCom device bindings could not be loaded. WeCom admission is paused.");
+  const unavailable = () => { throw Object.assign(new Error("wecom_bindings_unavailable"), { statusCode: 503 }); };
+  return { snapshot: unavailable, update: unavailable, isWriting: unavailable };
+});
+function runtimeWecomReady(agent) {
+  const age = Date.now() - toTime(agent?.wecomRemarkPhoneAt);
+  return agent?.wecomRuntimeMainProtocol === "v1" && age >= 0 && age < WINDOWS_AGENT_ONLINE_MS;
+}
 const wecomReader = createWecomReaderReadiness({
   jobs: () => state.automationJobs,
   findDevice: deviceId => repos.devices.findById(deviceId),
@@ -515,8 +532,28 @@ async function routeApi(req, res, url) {
     }
     return json(res, 405, { error: "method_not_allowed" });
   }
+  const bindingRoute = url.pathname.match(/^\/api\/v1\/wecom\/device-bindings(?:\/([1-9]\d{0,2}))?$/);
+  if (bindingRoute && (req.method === "GET" && !bindingRoute[1] || req.method === "PUT" && bindingRoute[1])) {
+    requireAuth(req, ["admin"]);
+    res.setHeader("Cache-Control", "no-store");
+    const { revision, bindings } = req.method === "PUT"
+      ? await wecomDeviceBindings.update(bindingRoute[1], await readJson(req))
+      : wecomDeviceBindings.snapshot();
+    return json(res, 200, { revision, bindings });
+  }
+  const wecomAdminRoute = url.pathname.match(/^\/api\/v1\/admin\/wecom\/tasks(?:\/([A-Za-z0-9_-]{1,100}))?$/);
+  if (wecomAdminRoute && req.method === "GET") {
+    requireAuth(req, ["admin"]);
+    res.setHeader("Cache-Control", "no-store");
+    const jobId = wecomAdminRoute[1];
+    if (!jobId) return json(res, 200, listWecomAdminTasks(state.automationJobs, url.searchParams));
+    const job = state.automationJobs.find(row => row.jobId === jobId && row.kind === WECOM_PREVIEW_KIND);
+    if (!job) return json(res, 404, { error: "wecom_task_not_found" });
+    return json(res, 200, wecomAdminTaskDetail(job, repos.windowsTasks.findById(job.windowsTaskId), signedEvidenceUrl));
+  }
   if (url.pathname === "/api/v1/wecom/devices" && req.method === "GET") {
     const ctx = requireAuth(req, ["admin"]);
+    const { registry } = wecomDeviceBindings.snapshot();
     const onlyOnline = url.searchParams.get("onlineOnly");
     if (onlyOnline !== null && !["true", "false"].includes(onlyOnline)) return json(res, 400, { error: "invalid_online_only" });
     const counts = new Map();
@@ -529,38 +566,46 @@ async function routeApi(req, res, url) {
       const occupancy = deviceOccupancyForViewer(device, ctx, { readOnly: true }) || (runningTask ? { kind: runningTask.type, label: "设备任务执行中" } : null);
       return publicWecomDevice(device, { online: adbOnline || isDeviceAgentOnline(device), adbOnline,
         agentOnline: Boolean(agent && isWindowsAgentOnline(agent)), listed: isDeviceListed(device), occupancy,
-        mappingCount: counts.get(String(device.deviceName || "")), readerReason: wecomReader.reason(device, readerFaults) });
+        mappingCount: counts.get(String(device.deviceName || "")), registry,
+        readerReason: registry[device.deviceName]?.runtimeMain && !runtimeWecomReady(agent)
+          ? "wecom_runtime_binding_agent_required" : wecomReader.reason(device, readerFaults) });
     }).filter(row => onlyOnline !== "true" || row.online);
     const active = state.automationJobs.filter(j => j.kind === WECOM_PREVIEW_KIND && isActiveAutomationStatus(j.status)).length;
     return json(res, 200, { devices: rows, total: rows.length, updatedAt: nowIso(), capacity: { limit: 3, active, remaining: Math.max(0, 3 - active) } });
   }
   if (url.pathname === "/api/v1/user/automation/wecom-preview-devices" && req.method === "GET") {
     requireAuth(req, ["admin"]);
+    const { registry } = wecomDeviceBindings.snapshot();
     const devices = [];
     const readerFaults = wecomReader.faults();
     for (const device of state.devices) {
       try {
-        const target = previewTarget(device);
-        const readerReason = wecomReader.reason(device, readerFaults);
-        devices.push({ deviceId: device.deviceId, ...target, appSlots: previewSlots(device),
+        const target = previewTarget(device, undefined, registry);
+        const agent = repos.agents.findById(device.adb?.agentId);
+        const readerReason = target.runtimeMain && !runtimeWecomReady(agent)
+          ? "wecom_runtime_binding_agent_required" : wecomReader.reason(device, readerFaults);
+        devices.push({ deviceId: device.deviceId, ...target, appSlots: previewSlots(device, registry),
           available: !readerReason && isDeviceListed(device) && isAdbOnline(device) && !activeDeviceLockForTask(device.deviceId),
           ...(readerReason ? { unavailableReason: readerReason } : {}) });
-      } catch { /* Only the eight verified physical devices are exposed. */ }
+      } catch { /* Only verified physical bindings are exposed. */ }
     }
     return json(res, 200, { devices, modes: ["preview", "send"] });
   }
   if (url.pathname === '/api/v1/user/automation/wecom-cps-devices' && req.method === 'GET') {
     requireAuth(req,['admin']);
+    res.setHeader("Cache-Control", "no-store");
+    const { registry, revision, bindings } = wecomDeviceBindings.snapshot();
     const devices=[];
     for(const device of state.devices) {
       try {
-        const target=previewTarget(device),agent=state.windowsAgents.find(a=>a.agentId===device.adb?.agentId);
+        const target=previewTarget(device,undefined,registry),agent=state.windowsAgents.find(a=>a.agentId===device.adb?.agentId);
         const age=Date.now()-toTime(agent?.wecomRemarkPhoneAt);
-        devices.push({deviceId:device.deviceId,...target,appSlots:previewSlots(device),
-          cpsRemarkPhoneReady:agent?.wecomRemarkPhoneProtocol==='verified-v1' && age>=0 && age<WINDOWS_AGENT_ONLINE_MS});
+        devices.push({deviceId:device.deviceId,...target,appSlots:previewSlots(device,registry),
+          cpsRemarkPhoneReady:(!target.runtimeMain || runtimeWecomReady(agent)) &&
+            agent?.wecomRemarkPhoneProtocol==='verified-v1' && age>=0 && age<WINDOWS_AGENT_ONLINE_MS});
       }catch{/* Only exact configured physical identities. No lock expiry or recovery. */}
     }
-    return json(res,200,{devices});
+    return json(res,200,{devices,revision,bindings});
   }
   const simpleInvitationSubmit = url.pathname === "/api/v1/wecom/customer-invitations" && req.method === "POST";
   if ((url.pathname === "/api/v1/user/automation/wecom-preview-tasks" && ["GET", "POST"].includes(req.method)) || simpleInvitationSubmit) {
@@ -568,7 +613,7 @@ async function routeApi(req, res, url) {
     if (req.method === "GET") return json(res, 200, { tasks: state.automationJobs
       .filter(j => j.kind === WECOM_PREVIEW_KIND && j.userId === ctx.userId).slice(0, 100).map(publicPreview) });
     const input = simpleInvitationSubmit
-      ? invitationRequest(await readJson(req), state.devices, { requestId: newId() })
+      ? invitationRequest(await readJson(req), state.devices, { requestId: newId(), registry: wecomDeviceBindings.snapshot().registry })
       : previewRequest(await readJson(req));
     const reply = (status, body) => json(res, simpleInvitationSubmit && status === 201 ? 202 : status,
       simpleInvitationSubmit && body.task ? { ...publicInvitation(body.task), reused: body.reused === true } : body);
@@ -576,12 +621,16 @@ async function routeApi(req, res, url) {
     return wecomSubmissionGate(gateKey, async () => {
       const existing = state.automationJobs.find(j => j.kind === WECOM_PREVIEW_KIND && j.userId === ctx.userId && j.wecomRequestId === input.requestId);
       if (existing) {
-        if ((existing.wecomRequireRemarkPhone === true) !== (input.requireRemarkPhone === true) || previewJobMode(existing) !== (input.mode || "preview") || existing.deviceId !== input.deviceId || existing.phoneNumber !== input.phoneNumber || previewJobSlot(existing) !== (input.appSlot ?? WECOM_PREVIEW_DEVICES[existing.wecomDeviceNumber]?.defaultAppSlot) || previewJobRemarks(existing).remarkName !== input.remarkName || previewJobRemarks(existing).description !== input.description) return reply(409, { error: "wecom_request_id_conflict" });
+        if ((existing.wecomRequireRemarkPhone === true) !== (input.requireRemarkPhone === true) || previewJobMode(existing) !== (input.mode || "preview") || existing.deviceId !== input.deviceId || existing.phoneNumber !== input.phoneNumber || previewJobSlot(existing) !== (input.appSlot ?? (existing.wecomRuntimeMain ? "main" : WECOM_PREVIEW_DEVICES[existing.wecomDeviceNumber]?.defaultAppSlot)) || previewJobRemarks(existing).remarkName !== input.remarkName || previewJobRemarks(existing).description !== input.description) return reply(409, { error: "wecom_request_id_conflict" });
         if ([...pendingWecomCommits].some(t => t.payload?.automationJobId === existing.jobId)) return reply(503, { error: "wecom_submission_pending" });
         return reply(200, { reused: true, task: publicPreview(existing) });
       }
+      const { revision, registry } = wecomDeviceBindings.snapshot();
+      if (input.configurationRevision !== undefined && input.configurationRevision !== revision) {
+        return reply(409, { error: "wecom_configuration_changed" });
+      }
       if (simpleInvitationSubmit) {
-        const target = previewTarget(repos.devices.findById(input.deviceId), input.appSlot);
+        const target = previewTarget(repos.devices.findById(input.deviceId), input.appSlot, registry);
         const prior = state.automationJobs.find(j => j.userId === ctx.userId && sameWecomRecipient({ deviceId: input.deviceId, wecomAndroidUser: target.androidUser, phoneNumber: input.phoneNumber }, j) && holdInvitation(j));
         if (prior) {
           if ([...pendingWecomCommits].some(t => t.payload?.automationJobId === prior.jobId)) return reply(503, { error: "wecom_submission_pending" });
@@ -595,7 +644,17 @@ async function routeApi(req, res, url) {
       }
       const device = repos.devices.findById(input.deviceId);
       if (!device) return reply(404, { error: "device_not_found" });
-      const target = previewTarget(device, input.appSlot);
+      const target = previewTarget(device, input.appSlot, registry);
+      if (wecomDeviceBindings.isWriting(target.deviceNumber)) return reply(409, { error: "wecom_configuration_changed" });
+      if (target.runtimeMain && input.requireRemarkPhone === true && input.configurationRevision === undefined) {
+        return reply(409, { error: "wecom_configuration_changed" });
+      }
+      if (target.runtimeMain && state.devices.filter(row => row.deviceName === target.deviceNumber).length !== 1) {
+        return reply(409, { error: "wecom_device_mapping_unconfirmed" });
+      }
+      if (target.runtimeMain && !runtimeWecomReady(repos.agents.findById(device.adb?.agentId))) {
+        return reply(409, { error: "wecom_runtime_binding_agent_required" });
+      }
       if (input.mode === "send") {
         const prior = state.automationJobs.find(j => sameWecomRecipient({ deviceId: device.deviceId, wecomAndroidUser: target.androidUser, phoneNumber: input.phoneNumber }, j) && previewSendState(j) === "unknown");
         if (prior) return reply(409, { error: "wecom_invitation_already_claimed_no_retry", jobId: prior.userId === ctx.userId ? prior.jobId : undefined });
@@ -609,6 +668,7 @@ async function routeApi(req, res, url) {
       try {
       const job = createAutomationJob({ kind: WECOM_PREVIEW_KIND, userId: ctx.userId, deviceId: device.deviceId, phoneNumber: input.phoneNumber });
       Object.assign(job, { wecomMode: input.mode || "preview", wecomRequestId: input.requestId, wecomDeviceNumber: target.deviceNumber, wecomAppSlot: target.appSlot, wecomAndroidUser: target.androidUser, wecomRemarkName: input.remarkName, wecomDescription: input.description });
+      if (target.runtimeMain) job.wecomRuntimeMain = true;
       if (input.requireRemarkPhone === true) job.wecomRequireRemarkPhone = true;
       const lock = acquireAutomationDeviceLock(device, job, ctx, { ttlMs: 300_000 });
       const windowsTask = queueAutomationWindowsTask(device, job);
@@ -2257,6 +2317,7 @@ async function routeApi(req, res, url) {
     if (!agent) return json(res, 404, { error: "windows_agent_not_found" });
     agent.wecomRemarkPhoneProtocol = url.searchParams.get('wecomRemarkPhone') === 'verified-v1' ? 'verified-v1' : '';
     agent.wecomRemarkPhoneAt = nowIso();
+    agent.wecomRuntimeMainProtocol = url.searchParams.get("wecomRuntimeMain") === "v1" ? "v1" : "";
     agent.wecomRecoveryProtocol=url.searchParams.get('wecomPreinputRecovery')===PREINPUT_RECOVERY?PREINPUT_RECOVERY:'';
     agent.wecomRecoveryAt=nowIso();
     const releaseOnWorkerExit = url.searchParams.get("wecomWorkerExitProtocol") === "1";
@@ -2329,6 +2390,7 @@ async function routeApi(req, res, url) {
       && item.status === "queued"
       && (item.type !== WECOM_PREVIEW_KIND || url.searchParams.get("wecomPreview") === "wecom-invitation-v4")
       && (item.type !== WECOM_PREVIEW_KIND || item.payload?.requireRemarkPhone !== true || url.searchParams.get('wecomRemarkPhone') === 'verified-v1')
+      && (!item.payload?.runtimeMain || url.searchParams.get("wecomRuntimeMain") === "v1")
       && (![WECOM_PREVIEW_KIND, WECOM_CLEANUP_KIND].includes(item.type) || (url.searchParams.get("wecomCleanupProtocol") === "1" && url.searchParams.get("wecomCausalProtocol") === "wecom-causal-v1"))
       && (!item.payload?.preinputRecovery || url.searchParams.get('wecomPreinputRecovery')===PREINPUT_RECOVERY)
       && wecomCleanup.canPick(item)
@@ -5006,7 +5068,7 @@ function queueAutomationWindowsTask(device, job) {
     type: typeByKind[job.kind],
     payload: {
       automationJobId: job.jobId,
-      ...(job.kind === WECOM_PREVIEW_KIND ? { deviceNumber: job.wecomDeviceNumber, ...(job.wecomAppSlot === undefined ? {} : { appSlot: job.wecomAppSlot }), ...(job.wecomRequireRemarkPhone === true ? {requireRemarkPhone:true} : {}), androidUser: job.wecomAndroidUser, ...previewJobRemarks(job), mode: previewJobMode(job), previewOnly: previewJobMode(job) !== "send" } : {}),
+      ...(job.kind === WECOM_PREVIEW_KIND ? { deviceNumber: job.wecomDeviceNumber, ...(job.wecomAppSlot === undefined ? {} : { appSlot: job.wecomAppSlot }), ...(job.wecomRequireRemarkPhone === true ? {requireRemarkPhone:true} : {}), ...(job.wecomRuntimeMain === true ? {runtimeMain:true} : {}), androidUser: job.wecomAndroidUser, ...previewJobRemarks(job), mode: previewJobMode(job), previewOnly: previewJobMode(job) !== "send" } : {}),
       ...(job.kind === "xhs_data_collect" ? { deviceName: device.deviceName || device.deviceId, windowDays: 30 } : {}),
       automationSessionId: job.sessionId || "",
       ...(state.automationSessions.find(s=>s.sessionId===job.sessionId)?.managedLookupGeneration ? {managedLookup:{protocol:MANAGED_LOOKUP_PROTOCOL,generation:state.automationSessions.find(s=>s.sessionId===job.sessionId).managedLookupGeneration}} : {}),

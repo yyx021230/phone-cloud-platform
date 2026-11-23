@@ -7,21 +7,21 @@ import { wecomErrorInfo } from "./wecom-errors.mjs";
 export const WECOM_PREVIEW_KIND = "wecom_customer_preview";
 export const WECOM_PREVIEW_DEVICES = Object.freeze(JSON.parse(fs.readFileSync(new URL("./wecom-preview-devices.json", import.meta.url), "utf8")));
 
-export function previewTarget(device, appSlot) {
+export function previewTarget(device, appSlot, registry = WECOM_PREVIEW_DEVICES) {
   const number = String(device?.deviceName || "");
-  if (!Object.hasOwn(WECOM_PREVIEW_DEVICES, number)) throw problem("wecom_device_not_allowed", 403);
+  if (!Object.hasOwn(registry, number)) throw problem("wecom_device_not_allowed", 403);
+  const entry = registry[number];
   const serial = String(device?.adb?.serial || "");
-  if (!/^[A-Za-z0-9_.:-]+$/.test(serial) || device.deviceId !== `adb:${serial}` || serial !== WECOM_PREVIEW_DEVICES[number].serial) throw problem("wecom_device_mapping_unconfirmed", 409);
-  const entry = WECOM_PREVIEW_DEVICES[number];
+  if (!/^[A-Za-z0-9_.:-]+$/.test(serial) || device.deviceId !== `adb:${serial}` || serial !== entry.serial) throw problem("wecom_device_mapping_unconfirmed", 409);
   const selected = appSlot === undefined ? entry.defaultAppSlot : appSlot;
   if (!["main", "clone"].includes(selected)) throw problem("invalid_wecom_app_slot", 400);
   if (!Object.hasOwn(entry.appSlots, selected)) throw problem("wecom_app_slot_not_configured", 409);
-  return { deviceNumber: number, appSlot: selected, androidUser: entry.appSlots[selected] };
+  return { deviceNumber: number, appSlot: selected, androidUser: entry.appSlots[selected], ...(entry.runtimeMain ? { runtimeMain: true } : {}) };
 }
 
-export function previewSlots(device) {
-  const target = previewTarget(device);
-  return Object.keys(WECOM_PREVIEW_DEVICES[target.deviceNumber].appSlots).map(slot => previewTarget(device, slot));
+export function previewSlots(device, registry = WECOM_PREVIEW_DEVICES) {
+  const target = previewTarget(device, undefined, registry);
+  return Object.keys(registry[target.deviceNumber].appSlots).map(slot => previewTarget(device, slot, registry));
 }
 
 // Records created before slots were introduced retain their original user.
@@ -57,7 +57,9 @@ export function sameWecomRecipient(job, other) {
     && job.deviceId === other.deviceId && job.wecomAndroidUser === other.wecomAndroidUser && job.phoneNumber === other.phoneNumber;
 }
 export function previewRequest(input) {
-  if (!input || Object.keys(input).some(k => !["deviceId", "phoneNumber", "requestId", "appSlot", "remarkName", "description", "mode", "requireRemarkPhone"].includes(k))) throw problem("invalid_wecom_preview_fields", 400);
+  if (!input || Object.keys(input).some(k => !["deviceId", "phoneNumber", "requestId", "appSlot", "remarkName", "description", "mode", "requireRemarkPhone", "configurationRevision"].includes(k))) throw problem("invalid_wecom_preview_fields", 400);
+  if (input.configurationRevision !== undefined &&
+      (typeof input.configurationRevision !== "string" || !/^(?:initial|[a-f0-9-]{36})$/.test(input.configurationRevision))) throw problem("invalid_wecom_configuration_revision", 400);
   if (input.requireRemarkPhone !== undefined && typeof input.requireRemarkPhone !== 'boolean') throw problem('invalid_wecom_remark_phone_requirement',400);
   if (input.mode !== undefined && !["preview", "send"].includes(input.mode)) throw problem("invalid_wecom_mode", 400);
   if (Object.hasOwn(input, "appSlot") && !["main", "clone"].includes(input.appSlot)) throw problem("invalid_wecom_app_slot", 400);
@@ -87,7 +89,12 @@ export function publicPreview(job) {
 
 export function previewLease(task, job, lock, device, agentId, now = Date.now(), remainingMs = null) {
   try {
-    const target = previewTarget(device, previewJobSlot(job));
+    const runtimeMain = job.wecomRuntimeMain === true;
+    if ((task.payload?.runtimeMain === true) !== runtimeMain) return false;
+    const registry = runtimeMain ? {
+      [job.wecomDeviceNumber]: { serial: job.adbSerial, defaultAppSlot: "main", appSlots: { main: 0 } }
+    } : WECOM_PREVIEW_DEVICES;
+    const target = previewTarget(device, previewJobSlot(job), registry);
     const requested = previewJobRemarks(job), delivered = previewRemarkInput(task?.payload || {});
     return Boolean(task?.type === WECOM_PREVIEW_KIND && task.agentId === agentId && task.status === "running"
       && task.deviceId === device.deviceId && task.adbSerial === device.adb.serial && device.adb.agentId === agentId
@@ -123,17 +130,17 @@ function problem(code, statusCode) { return Object.assign(new Error(code), { sta
 
 // Integration facade: public phone number, configured application slot, target
 // customer and remark. Execution details remain in the existing leased task.
-export function invitationRequest(input, devices, { requestId } = {}) {
+export function invitationRequest(input, devices, { requestId, registry = WECOM_PREVIEW_DEVICES } = {}) {
   if (!input || typeof input !== "object" || Array.isArray(input)
       || Object.keys(input).some(k => !["deviceNumber", "appSlot", "phoneNumber", "remarkName"].includes(k))) throw problem("invalid_wecom_invitation_fields", 400);
   const number = typeof input.deviceNumber === "number" && Number.isInteger(input.deviceNumber) ? String(input.deviceNumber) : input.deviceNumber;
   if (typeof number !== "string" || !/^[1-9]\d{0,2}$/.test(number)) throw problem("invalid_wecom_device_number", 400);
-  if (!Object.hasOwn(WECOM_PREVIEW_DEVICES, number)) throw problem("wecom_device_not_allowed", 403);
+  if (!Object.hasOwn(registry, number)) throw problem("wecom_device_not_allowed", 403);
   const matches = devices.filter(d => d.deviceName === number);
   if (matches.length !== 1) throw problem("wecom_device_number_not_unique", 409);
-  const entry = WECOM_PREVIEW_DEVICES[number];
+  const entry = registry[number];
   if (input.appSlot === undefined && Object.keys(entry.appSlots).length > 1) throw problem("wecom_app_slot_required", 400);
-  const target = previewTarget(matches[0], input.appSlot);
+  const target = previewTarget(matches[0], input.appSlot, registry);
   return previewRequest({ deviceId: matches[0].deviceId, appSlot: target.appSlot, phoneNumber: input.phoneNumber,
     ...(input.remarkName === undefined ? {} : { remarkName: input.remarkName }), mode: "send",
     requestId });
@@ -163,15 +170,15 @@ export function publicInvitation(task) {
 // A small inventory view for integration clients. No SIM/customer/ADB identity
 // or task owner data is carried into this projection.
 export function publicWecomDevice(device, { online = false, adbOnline = false, agentOnline = false,
-  listed = false, occupancy = null, mappingCount = 1, readerReason = "" } = {}) {
+  listed = false, occupancy = null, mappingCount = 1, readerReason = "", registry = WECOM_PREVIEW_DEVICES } = {}) {
   const name = String(device.deviceName || "");
   const deviceNumber = /^[1-9]\d{0,2}$/.test(name) ? name : null;
   let slots = [], allowed = false;
-  try { slots = previewSlots(device); allowed = mappingCount === 1; } catch { /* Not a configured WeCom phone. */ }
+  try { slots = previewSlots(device, registry); allowed = mappingCount === 1; } catch { /* Not a configured WeCom phone. */ }
   if (!allowed) slots = [];
   const workerFault = occupancy?.kind === "wecom_physical_cleanup" && occupancy.deviceFault === true;
   const busy = Boolean(occupancy) && !workerFault;
-  const reason = !allowed ? (mappingCount > 1 && Object.hasOwn(WECOM_PREVIEW_DEVICES, name) ? "device_number_conflict" : "wecom_not_configured")
+  const reason = !allowed ? (mappingCount > 1 && Object.hasOwn(registry, name) ? "device_number_conflict" : "wecom_not_configured")
     : !listed ? "device_not_listed" : !adbOnline ? "adb_offline" : !agentOnline ? "agent_offline"
       : workerFault ? "wecom_worker_exit_unconfirmed" : busy ? "device_busy" : readerReason;
   const occupation = busy ? { type: occupancy.kind || "device_task",

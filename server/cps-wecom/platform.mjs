@@ -8,18 +8,19 @@ export function createPlatform({baseUrl,token,fetchImpl=fetch,mode='preview'}={}
     let response,data;
     try {response=await fetchImpl(new URL(route,base),{method,redirect:'error',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(input===undefined?{}:{body:JSON.stringify(input)}),signal:AbortSignal.timeout(5000)});const raw=await bounded(response);data=JSON.parse(raw);}
     catch{throw Error('cps_platform_outcome_unknown');}
-    if(!response.ok){const noAdmission=[409,429].includes(response.status)&&['device_busy','wecom_cleanup_pending','wecom_poco_unavailable','wecom_preview_capacity_full','device_not_available'].includes(data.error);
+    if(!response.ok){const noAdmission=[409,429].includes(response.status)&&['device_busy','wecom_cleanup_pending','wecom_poco_unavailable','wecom_preview_capacity_full','device_not_available','wecom_configuration_changed','wecom_runtime_binding_agent_required'].includes(data.error);
       throw Object.assign(Error('cps_platform_request_rejected'),{noAdmission});}return data;
   }
   return {mode,
     async inventory(){
       const [v,internal]=await Promise.all([call('GET','/api/v1/wecom/devices'),call('GET','/api/v1/user/automation/wecom-cps-devices')]);
       if(!Array.isArray(v.devices)||!Array.isArray(internal.devices)||!v.capacity||!['limit','active','remaining'].every(k=>Number.isSafeInteger(v.capacity[k])&&v.capacity[k]>=0))throw Error('cps_platform_inventory_invalid');
-      return {...v,devices:v.devices.map(d=>{const matches=internal.devices.filter(i=>i.deviceNumber===d.deviceNumber);return {...d,deviceId:matches.length===1?matches[0].deviceId:null,remarkPhoneReady:matches.length===1&&matches[0].cpsRemarkPhoneReady===true};})};
+      return {...v,revision:internal.revision,bindings:internal.bindings,devices:v.devices.map(d=>{const matches=internal.devices.filter(i=>i.deviceNumber===d.deviceNumber);return {...d,deviceId:matches.length===1?matches[0].deviceId:null,remarkPhoneReady:matches.length===1&&matches[0].cpsRemarkPhoneReady===true};})};
     },
-    async submit(lead){
+    async submit(lead,configurationRevision){
       const name=remarkName({...lead.input,lead_id:lead.leadId});
-      const v=await call('POST','/api/v1/user/automation/wecom-preview-tasks',{deviceId:lead.deviceId,requestId:lead.requestId,appSlot:lead.target.appSlot,phoneNumber:lead.input.phone,remarkName:name,description:'leadId:'+lead.leadId,requireRemarkPhone:true,mode});
+      const v=await call('POST','/api/v1/user/automation/wecom-preview-tasks',{deviceId:lead.deviceId,requestId:lead.requestId,appSlot:lead.target.appSlot,phoneNumber:lead.input.phone,remarkName:name,description:'leadId:'+lead.leadId,requireRemarkPhone:true,mode,
+        ...(configurationRevision === undefined ? {} : {configurationRevision})});
       if(typeof v.task?.jobId!=='string')throw Error('cps_platform_outcome_unknown');return v.task;
     },
     async find(lead){

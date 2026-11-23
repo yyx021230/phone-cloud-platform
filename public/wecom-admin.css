@@ -1,0 +1,97 @@
+.wecom-admin {
+  --wa-accent: #65d9be;
+  --wa-surface: #141d26;
+  --wa-panel: #111921;
+  display: grid;
+  gap: 16px;
+}
+
+.main:has(> [data-page="wecom-admin"]:not(.hidden)) > .topbar
+  :is(#userTopMetrics, #refreshButton, a[href="./lookup-pool.html"]) { display: none; }
+.wecom-admin [hidden] { display: none !important; }
+.wecom-admin .wa-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.wecom-admin .wa-metric {
+  display: grid;
+  gap: 6px;
+  padding: 13px 16px 13px 18px;
+  min-height: 72px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--line);
+  border-radius: 8px;
+  background: var(--wa-surface);
+}
+.wecom-admin .wa-metric > span { color: var(--muted); font-size: 12px; }
+.wecom-admin .wa-metric > strong { font-size: 24px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.wecom-admin .wa-metric small { margin-left: 7px; color: var(--muted); font-size: 12px; font-weight: 500; }
+.wecom-admin .wa-metric.wa-good { border-left-color: var(--wa-accent); }
+.wecom-admin .wa-metric.wa-hold { border-left-color: var(--warn); }
+.wecom-admin .wa-control-bar,
+.wecom-admin .wa-refresh,
+.wecom-admin .wa-paging,
+.wecom-admin .wa-dialog header,
+.wecom-admin .wa-dialog footer { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.wecom-admin .wa-control-bar,
+.wecom-admin .wa-dialog header { justify-content: space-between; }
+.wecom-admin .wa-refresh > span,
+.wecom-admin .wa-paging > span,
+.wecom-admin .wa-count { color: var(--muted); font-size: 12px; }
+.wecom-admin .wa-tabs { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 9px; background: var(--wa-panel); }
+.wecom-admin .wa-tabs button { background: transparent; color: var(--muted); min-height: 34px; border-radius: 6px; }
+.wecom-admin .wa-tabs button[aria-pressed="true"] { background: var(--wa-surface); color: var(--wa-accent); }
+.wecom-admin .wa-section { min-width: 0; padding: 18px; border: 1px solid var(--line); border-radius: 10px; background: var(--wa-panel); }
+.wecom-admin .wa-tools { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-bottom: 15px; }
+.wecom-admin .wa-tools label, .wecom-admin .wa-fields label { color: var(--muted); display: grid; gap: 5px; font-size: 12px; }
+.wecom-admin .wa-tools input, .wecom-admin .wa-tools select { min-width: 130px; }
+.wecom-admin .wa-tools input[type="search"] { width: clamp(190px, 21vw, 245px); max-width: 100%; }
+.wecom-admin input, .wecom-admin select {
+  color: var(--ink); min-height: 38px; padding: 7px 10px; border: 1px solid var(--line);
+  border-radius: 7px; background: var(--bg); font-size: 14px;
+}
+.wecom-admin :is(button, input, select):focus-visible { outline: 2px solid var(--wa-accent); outline-offset: 2px; }
+.wecom-admin .wa-primary { background: var(--wa-accent); color: #10241f; border-radius: 7px; }
+.wecom-admin .wa-tools > .wa-primary { margin-left: auto; }
+.wecom-admin .wa-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
+.wecom-admin table { width: 100%; min-width: 620px; border-collapse: collapse; }
+.wecom-admin th, .wecom-admin td { border-bottom: 1px solid var(--line); text-align: left; padding: 10px 12px; }
+.wecom-admin th { background: var(--wa-surface); color: var(--muted); font-size: 12px; white-space: nowrap; }
+.wecom-admin td { font-size: 13px; overflow-wrap: anywhere; }
+.wecom-admin tr:last-child td { border-bottom: 0; }
+.wecom-admin td small { color: var(--muted); display: block; font-size: 11px; margin-top: 2px; }
+.wecom-admin .wa-number { color: var(--ink); font-size: 15px; font-variant-numeric: tabular-nums; }
+.wecom-admin .wa-badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-weight: 630; white-space: nowrap; background: rgba(147, 164, 184, .13); color: #afbecb; }
+.wecom-admin .wa-badge.wa-good { background: rgba(101, 217, 190, .13); color: var(--wa-accent); }
+.wecom-admin .wa-badge.wa-hold { background: rgba(255, 194, 71, .13); color: var(--warn); }
+.wecom-admin .wa-badge.wa-bad { background: rgba(255, 102, 112, .14); color: #ff9aa1; }
+.wecom-admin .wa-link { background: transparent; color: var(--wa-accent); padding: 0 5px; min-height: 30px; white-space: nowrap; }
+.wecom-admin .wa-empty { padding: 25px; text-align: center; color: var(--muted); }
+.wecom-admin .wa-count, .wecom-admin .wa-paging { margin: 12px 0 0; }
+.wecom-admin .wa-paging > span { margin-right: auto; }
+.wecom-admin .wa-notice { font-size: 13px; color: var(--muted); margin: 0; }
+.wecom-admin .wa-dialog {
+  width: min(480px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow-y: auto;
+  padding: 20px; color: var(--ink); background: var(--wa-surface); border: 1px solid var(--line); border-radius: 10px;
+}
+.wecom-admin .wa-dialog::backdrop { background: #080e15c4; }
+.wecom-admin .wa-dialog.wa-detail { width: min(700px, calc(100vw - 24px)); }
+.wecom-admin .wa-dialog header { margin-bottom: 15px; }
+.wecom-admin .wa-dialog header h2 { font-size: 18px; margin: 0; }
+.wecom-admin .wa-dialog footer { justify-content: flex-end; margin-top: 12px; }
+.wecom-admin .wa-fields { display: grid; gap: 10px; margin-bottom: 10px; }
+.wecom-admin .wa-task-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; margin: 0 0 14px; }
+.wecom-admin .wa-task-meta dt { color: var(--muted); font-size: 12px; }
+.wecom-admin .wa-task-meta dd { margin: 3px 0 0; font-size: 14px; overflow-wrap: anywhere; }
+.wecom-admin .wa-detail-block { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 10px; }
+.wecom-admin .wa-detail-block h3 { margin: 0 0 8px; font-size: 15px; }
+.wecom-admin .wa-detail-block p, .wecom-admin .wa-detail-block :is(figcaption, code) { margin: 5px 0; color: var(--muted); font-size: 12px; }
+.wecom-admin .wa-detail-block pre { margin: 5px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; color: var(--muted); }
+.wecom-admin .wa-detail-block figure { margin: 8px 0; }
+.wecom-admin .wa-detail-block img { display: block; max-width: 100%; max-height: 420px; border-radius: 6px; }
+.wecom-admin .wa-timeline { margin: 0; padding: 0; list-style: none; }
+.wecom-admin .wa-timeline li { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; font-size: 13px; }
+.wecom-admin .wa-timeline time { color: var(--muted); white-space: nowrap; }
+
+@media (max-width: 680px) {
+  .wecom-admin .wa-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .wecom-admin .wa-section { padding: 12px; }
+  .wecom-admin .wa-tools > .wa-primary { margin-left: 0; }
+}

@@ -11,6 +11,7 @@ from unittest.mock import patch
 import wecom_platform_preview as host
 from wecom_cleanup import ABSENT, MAIN, TEST, pid_command
 from wecom_cleanup_contract import CausalLeaseBudget
+from wecom_physical_verify import VerifyStop
 
 def checked_pid_shell(fn):
     checked_commands = {pid_command(package): f'pidof {package}' for package in (MAIN, TEST)}
@@ -69,6 +70,25 @@ class HostGuardTests(unittest.TestCase):
             for change in [dict(causalLease={}),dict(causalLease=dict(value['causalLease'],purpose='verification')),dict(extra='not-allowed')]:
                 with self.subTest(change=change),self.assertRaises(host.SafeStop):host.validate_config(dict(value,**change))
         with self.assertRaisesRegex(host.SafeStop,'wecom_cleanup_bootstrap_missing'):host.validate_config(value)
+
+    def test_runtime_main_requires_exact_causal_binding_and_cannot_use_clone(self):
+        value = dict(self.config('59'), deviceNumber='203', serial='runtime-fixture', deviceId='adb:runtime-fixture',
+                     appSlot='main', androidUser=0, runtimeMain=True)
+        with self.assertRaisesRegex(host.SafeStop, 'invalid_wecom_runtime_binding'):
+            host.validate_config(value)
+        value['physicalCleanup'] = dict(version=1, obligationId='fixture-duty', originalTaskId=value['taskId'],
+            executionId='fixture-execution', deviceId=value['deviceId'], serial=value['serial'], agentId=value['agentId'],
+            appSlot='main', androidUser=0, nonce='fixture-nonce')
+        value['causalLease'] = dict(protocol='wecom-causal-v1', epoch='fixture', leaseId='fixture', purpose='business')
+        with patch.object(host, 'physical_bootstrap_hosts', [object()]), patch.object(host, 'physical_bootstrap_runtime', object()), \
+                patch.object(host, 'physical_bootstrap_causal', {'bindingNonce':'fixture-nonce'}):
+            self.assertEqual(host.validate_config(value)['deviceNumber'], '203')
+            self.assertEqual(host.device_profile(value)['elementInput'], 'adb_v1')
+            for invalid in (dict(value, appSlot='clone', androidUser=999),
+                            dict(value, serial='another', deviceId='adb:another'),
+                            dict(value, causalLease={})):
+                with self.subTest(invalid=invalid), self.assertRaises((host.SafeStop, VerifyStop)):
+                    host.validate_config(invalid)
 
     def test_orphan_causal_ticket_without_physical_binding_cannot_bypass_bootstrap(self):
         with self.assertRaisesRegex(host.SafeStop,'wecom_cleanup_binding_mismatch'):

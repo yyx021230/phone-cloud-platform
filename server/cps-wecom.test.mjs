@@ -14,9 +14,9 @@ const members=[{wecom_corp_id:'ww_fixture',wecom_userid:'member_main',deviceNumb
 const config=(callbackUrl='http://127.0.0.1:1/api/v1/lead/callback')=>parseClients(JSON.stringify([{appId:'cps_partner_demo',secret,callbackUrl,allowLoopbackTest:true,allDeviceStatus:true,members}]));
 const business=(id=123456n,member='member_main')=>({lead_id:id,phone:'13800138000',wecom_userid:member,wecom_corp_id:'ww_fixture'});
 const inventory=()=>({updatedAt:'fixture',capacity:{limit:2,active:0,remaining:2},devices:[...members.map(m=>({deviceNumber:m.deviceNumber,deviceName:m.deviceNumber,deviceId:'adb:fixture'+m.deviceNumber,online:true,adbOnline:true,agentOnline:true,listed:true,busy:false,available:true,wecomAllowed:true,remarkPhoneReady:true,appSlots:[{appSlot:m.appSlot}],occupancy:null})),{deviceNumber:'78',deviceName:'78',online:false,adbOnline:false,agentOnline:true,listed:true,busy:false,wecomAllowed:false,available:false,appSlots:[],unavailableReason:'wecom_not_configured'}]});
-async function fixture(t,{platform,fetchImpl,mode='send'}={}) {
+async function fixture(t,{platform,fetchImpl,mode='send',clients=config()}={}) {
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'cps-wecom-test-'));
-  let now=1793584800000,seq=0;const store=await createStore({file:path.join(dir,'journal.json')});const clients=config();const submissions=[];let task=null;
+  let now=1793584800000,seq=0;const store=await createStore({file:path.join(dir,'journal.json')});const submissions=[];let task=null;
   platform ||= {mode,inventory:async()=>inventory(),submit:async lead=>{submissions.push(lead.requestId);return task={jobId:'fixture-job-'+lead.leadId,requestId:lead.requestId,deviceId:lead.deviceId,deviceNumber:lead.target.deviceNumber,appSlot:lead.target.appSlot,mode:platform.mode,status:'running',result:{}};},find:async()=>task};
   const callbacks=[];fetchImpl ||= async(url,options)=>{callbacks.push(parseBody(options.body));return new Response(JSON.stringify({success:true,code:200}),{status:200});};
   const service=createService({store,clients,platform,fetchImpl,clock:()=>now,nonce:()=>`callback_nonce_${++seq}`});
@@ -62,6 +62,29 @@ test('same lead with new nonce returns accepted once; parameter changes and unco
   assert.equal((await f.service.handle('POST',ROUTES.dispatch,f.signed({...business(),phone:'13900139000'}))).body.code,2003);
   assert.equal((await f.service.handle('POST',ROUTES.dispatch,f.signed(business(2n,'missing')))).body.code,2003);
   await f.service.tick();assert.equal(f.submissions.length,1);await f.service.tick();assert.equal(f.submissions.length,1);
+});
+test('a new runtime phone collision never dispatches via the old static member',async t=>{
+  const phone='19900000159', other='19900000155';
+  const clients=parseClients(JSON.stringify([{appId:'cps_partner_demo',secret,callbackUrl:'https://example.invalid/api/v1/lead/callback',
+    allDeviceStatus:true,members:[
+      {deviceNumber:'59',appSlot:'main',wecom_phone:phone,bindingVerified:true},
+      {deviceNumber:'155',appSlot:'clone',wecom_phone:other,bindingVerified:true},
+    ]}]));
+  let bindings=[];
+  const platform={mode:'send',inventory:async()=>({...inventory(),bindings,revision:'initial'}),submit:async()=>assert.fail('ambiguous member must not dispatch')};
+  const f=await fixture(t,{platform,clients});
+  const send=(lead_id,customer='19900000071')=>f.service.handle('POST',ROUTES.dispatch,f.signed({lead_id,phone:customer,wecom_phone:phone}));
+  assert.equal((await send(71n)).body.success,true);
+  bindings=[{deviceNumber:'203',enabled:true,wecomPhone:phone,wecomName:'合成冲突'}];
+  assert.equal((await send(71n)).body.success,true,'an existing lead is still a read-only acknowledgement');
+  assert.equal((await send(72n,'19900000072')).body.code,2003,'new work cannot silently fall back to the static phone');
+  await f.service.tick();
+  assert.deepEqual(f.store.snapshot().leads.map(row=>[row.leadId,row.stage,row.error]),[['71','needs_attention','member_mapping_changed']]);
+  const listed=await f.service.handle('POST',ROUTES.devices,f.signed({}));
+  assert.equal(listed.body.result.devices.find(row=>row.device_number==='59').available,false);
+  assert.equal(listed.body.result.devices.find(row=>row.device_number==='155').available,true);
+  bindings=[{...bindings[0],enabled:false}];
+  assert.equal((await send(73n,'19900000073')).body.success,true,'pausing the colliding binding restores the unchanged static route');
 });
 test('lost submission acknowledgement is reconciled by original request, never submitted twice',async t=>{
   let lead,posts=0;const platform={mode:'send',inventory:async()=>inventory(),submit:async r=>{lead=r;posts++;throw Error('fixture_lost_ack');},find:async()=>({jobId:'original',requestId:lead.requestId,deviceId:lead.deviceId,deviceNumber:lead.target.deviceNumber,appSlot:lead.target.appSlot,mode:platform.mode,status:'running',result:{}})};

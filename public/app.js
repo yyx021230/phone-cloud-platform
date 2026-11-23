@@ -1,4 +1,4 @@
-import { createWecomAutomationPanel } from "./wecom-automation-ui.js?v=20261029-invitation-rc5";
+import { createWecomAutomationPanel } from "./wecom-automation-ui.js?v=20261123-wecom-bindings-console";
 import { renderLookupCardStatus } from "./lookup-card-status.js?v=20261021-scheduling-rc2";
 
 import { ScreenInactivityGuard } from "./screen-inactivity-guard.js?v=20260902-screen-idle-10m-baseline-v2";
@@ -665,6 +665,7 @@ function windowsTaskButtonLabel(type) {
 function pageCopy(page) {
   return {
     "lookup-admin": ["查名字", "手机账号、任务过程与失败现场"],
+    "wecom-admin": ["企微管理", "设备白名单、接单状态、任务与失败现场"],
     "xhs-daily-admin": ["小红书采集日志", "每天定时批次的成功、失败和跳过明细"],
     dashboard: ["总览", "平台、Windows 管理器和手机状态"],
     "user-workbench": ["用户工作台", "查看设备短信库和提交自动化扫码任务"],
@@ -713,6 +714,29 @@ function renderXhsDailyAdmin(active) {
   });
 }
 
+function renderWecomAdmin(active) {
+  const host = document.getElementById("wecomAdminHost");
+  if (!host) return;
+  const token = active ? state.token : "";
+  if (host.wecomView?.token === token) return;
+  host.wecomView?.dispose?.();
+  host.wecomView = null;
+  if (!token) return;
+  const view = { token };
+  host.wecomView = view;
+  import("./wecom-admin.js?v=20261123").then(module => {
+    if (host.wecomView === view) view.dispose = module.mountWecomAdmin(host, {
+      context: () => ({ role: state.user?.role, token: state.token })
+    });
+  }).catch(() => {
+    if (host.wecomView !== view) return;
+    host.wecomView = null;
+    const notice = host.querySelector("#wecomAdminNotice");
+    notice.hidden = false;
+    notice.textContent = "企微管理加载失败，请刷新重试。";
+  });
+}
+
 function renderShell() {
   const isAuthenticated = Boolean(state.user);
   renderXhsDailyAdmin(state.user?.role === "admin" && state.page === "xhs-daily-admin");
@@ -720,13 +744,17 @@ function renderShell() {
   document.body.classList.toggle("auth-screen", !isAuthenticated);
   document.body.classList.toggle("admin-chrome", isAuthenticated && state.user?.role === "admin");
   els.loginScreen?.classList.toggle("hidden", isAuthenticated);
-  if (!isAuthenticated) { const host=document.getElementById('lookupAdminHost');if(host){host.lookupCleanup?.();host.lookupCleanup=null;host.dataset.mounted='';host.shadowRoot?.replaceChildren();}return; }
+  if (!isAuthenticated) {
+    renderWecomAdmin(false);
+    const host=document.getElementById('lookupAdminHost');if(host){host.lookupCleanup?.();host.lookupCleanup=null;host.dataset.mounted='';host.shadowRoot?.replaceChildren();}return;
+  }
 
   const allowed = allowedPages();
   if (!allowed.includes(state.page)) {
     state.page = allowed[0] || "dashboard";
     localStorage.setItem("phoneCloudPage", state.page);
   }
+  renderWecomAdmin(state.user.role === "admin" && state.page === "wecom-admin");
   const [title, summary] = pageCopy(state.page);
   const userWorkbenchChrome = state.page === "user-workbench";
   const showTopDeviceMetrics = userWorkbenchChrome || (state.user?.role === "admin" && ["dashboard", "devices"].includes(state.page));
@@ -4791,6 +4819,9 @@ document.addEventListener("change", (event) => {
 });
 
 els.refreshButton.addEventListener("click", () => loadAll().catch((error) => alert(error.message)));
+document.getElementById("userWecomManage")?.addEventListener("click", () => {
+  if (state.user?.role === "admin") document.querySelector('[data-page-button="wecom-admin"]')?.click();
+});
 
 els.userTopAdminButton?.addEventListener("click", () => {
   state.page = "dashboard";

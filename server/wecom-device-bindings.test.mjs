@@ -1,0 +1,32 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { openWecomDeviceBindings } from "./wecom-device-bindings.mjs";
+
+test("device binding saves only one matching revision and keeps durable data after rejected writes", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "wecom-bindings-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const device = (deviceName, serial) => ({deviceName, deviceId: "adb:" + serial, adb: { serial }});
+  let inventory = [device("203", "fixture203"), device("204", "fixture204")];
+  const file = path.join(dir, "bindings.json");
+  const options = { file, legacy: {}, devices: () => inventory, bindingBusy: () => false };
+  const store = await openWecomDeviceBindings(options);
+  const input = { revision: store.snapshot().revision, enabled: true, wecomPhone: "19900000203", wecomName: "测试号" };
+  const writes = await Promise.allSettled([store.update("203", input), store.update("204", {...input,wecomPhone:"19900000204"})]);
+  assert.equal(writes[0].status, "fulfilled");
+  assert.equal(writes[1].reason.message, "wecom_configuration_changed");
+  const enabled = store.snapshot();
+  assert.equal(enabled.registry["203"].serial, "fixture203");
+  await assert.rejects(store.update("204", {...input,revision:enabled.revision}), /wecom_device_binding_conflict/);
+  inventory.push(device("204", "duplicate204"));
+  await assert.rejects(store.update("204", {...input,revision:enabled.revision,wecomPhone:"19900000204"}), /wecom_device_mapping_unconfirmed/);
+  assert.equal(store.snapshot(), enabled);
+  inventory = [];
+  const paused = await store.update("203", { revision:enabled.revision,enabled:false });
+  assert.equal(paused.registry["203"], undefined);
+  assert.equal(paused.bindings[0].wecomPhone, input.wecomPhone);
+  assert.deepEqual((await openWecomDeviceBindings(options)).snapshot(), paused);
+  assert.equal((await fs.stat(file)).mode & 0o077, 0);
+});

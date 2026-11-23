@@ -8,6 +8,95 @@ export const wecomErrorLabel = task => {
 };
 const localRejection = message => Object.assign(new Error(message), { definiteResponse: true });
 
+export function mountWecomBindings({ scope, context, request, onSaved }) {
+  const panel = scope.querySelector("#wecomBindingsPanel");
+  const form = scope.querySelector("#wecomBindingsForm");
+  const status = scope.querySelector("#wecomBindingsStatus");
+  const listeners = new AbortController();
+  const { deviceNumber, wecomPhone, wecomName } = form.elements;
+  const path = "/api/v1/wecom/device-bindings";
+  let activeToken = "", configuration, busy = false, generation = 0;
+  const buttons = form.querySelectorAll("button");
+  const controls = () => buttons.forEach(button => { button.disabled = busy || !configuration; });
+  const selected = () => configuration?.bindings.find(row => row.deviceNumber === deviceNumber.value);
+  function showBinding() {
+    const row = selected();
+    wecomPhone.value = row?.wecomPhone || ""; wecomName.value = row?.wecomName || "";
+    status.textContent = row ? (row.enabled ? "已启用接单" : "已停用接单") : "";
+  }
+  function sync(ctx) {
+    const token = ctx.role === "admin" ? ctx.token || "" : "";
+    if (activeToken === token) return;
+    activeToken = token; generation++; busy = false; configuration = undefined;
+    if (panel.open) panel.close();
+    form.reset(); status.textContent = ""; controls();
+  }
+  async function load({ fill = true } = {}) {
+    const ctx = context(); sync(ctx);
+    if (!activeToken || busy) return;
+    const turn = generation;
+    busy = true; controls();
+    try {
+      const data = await request(ctx, path);
+      if (turn !== generation) return;
+      if (!Array.isArray(data.bindings) || typeof data.revision !== "string") throw new Error("invalid_wecom_bindings");
+      configuration = data;
+      if (fill) showBinding();
+    } catch {
+      if (turn === generation) { configuration = undefined; status.textContent = "读取失败，请关闭后重新打开。"; }
+    } finally { if (turn === generation) { busy = false; controls(); } }
+  }
+  deviceNumber.addEventListener("change", showBinding, { signal: listeners.signal });
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const ctx = context(); sync(ctx);
+    if (!activeToken || busy || !configuration) return;
+    const number = deviceNumber.value.trim(), enabled = event.submitter?.value !== "pause";
+    if (!/^[1-9][0-9]{0,2}$/.test(number)) { status.textContent = "请输入有效的手机编号。"; return; }
+    const input = { revision: configuration.revision, enabled };
+    if (enabled || !selected()) {
+      input.wecomPhone = wecomPhone.value.trim(); input.wecomName = wecomName.value.trim();
+      if (!/^1[3-9][0-9]{9}$/.test(input.wecomPhone) || !input.wecomName) {
+        status.textContent = "请输入企微登录手机号和昵称。"; return;
+      }
+    }
+    const turn = generation;
+    busy = true; controls();
+    try {
+      const updated = await request(ctx, path + "/" + number, input, "PUT");
+      if (turn !== generation) return;
+      configuration = updated;
+      status.textContent = enabled ? "已保存，后续派单按当前配置。" : "已停用接单，在途任务继续收尾。";
+      void onSaved();
+    } catch (error) {
+      if (turn !== generation) return;
+      if (!error.definiteResponse || error.message === "wecom_configuration_changed") {
+        busy = false;
+        await load({ fill: false });
+        if (turn !== generation) return;
+        if (configuration) status.textContent = "已重新读取配置，请核对后再保存。";
+      } else status.textContent = ({
+        wecom_device_busy: "这台手机还有企微任务，请等任务结束后再更换绑定。",
+        wecom_device_mapping_unconfirmed: "设备编号没有唯一匹配，请先核对库存。",
+        wecom_device_binding_conflict: "这个手机号或设备已绑定。",
+        wecom_legacy_binding_conflict: "此设备的原应用槽位无法用主号配置覆盖。"
+      })[error.message] || "保存失败，请核对配置。";
+    } finally { if (turn === generation) { busy = false; controls(); } }
+  }, { signal: listeners.signal });
+  return {
+    open(number = "") {
+      sync(context());
+      if (!activeToken || busy || panel.open) return;
+      form.reset();
+      deviceNumber.value = number;
+      showBinding();
+      panel.showModal();
+      void load();
+    },
+    dispose() { listeners.abort(); sync({}); },
+  };
+}
+
 // One pending submission per physical phone, across both slots. Storage contains
 // request identities only, never the customer's phone or authentication token.
 export function createWecomPanelModel({ request, storage } = {}) {
@@ -80,17 +169,20 @@ export function createWecomAutomationPanel({ context, document: doc = document, 
   const button = doc.getElementById("userWecomSubmit"), hint = doc.getElementById("userWecomHint"), history = doc.getElementById("userWecomTasks");
   const selectedSlots = new Map();
   let message = "", displayedSession = "", displayedDevice = "";
-  const model = createWecomPanelModel({ storage, request: async (ctx, route, input) => {
-    const response = await fetchImpl(ROOT + route, { method: input ? "POST" : "GET", credentials: "same-origin", redirect: "error",
+  const request = async (ctx, url, input, method = input ? "POST" : "GET") => {
+    const response = await fetchImpl(url, { method, credentials: "same-origin", redirect: "error",
       headers: { Authorization: `Bearer ${ctx.token}`, "Content-Type": "application/json" },
       ...(input ? { body: JSON.stringify(input) } : {}), signal: AbortSignal.timeout(15000) });
     const data = await response.json();
     if (!response.ok) throw Object.assign(new Error(({invalid_wecom_remarkName:"备注名最多20字，不能包含换行或控制字符",invalid_wecom_description:"描述最多120字，不能包含控制字符",wecom_invitation_already_claimed_no_retry:"此账户已尝试邀请这个客户，请核对原任务，不要重复发送"})[data.error] || data.error || "请求失败"), { definiteResponse: response.status < 500 });
     return data;
-  } });
+  };
+  const model = createWecomPanelModel({ storage, request: (ctx, route, input) => request(ctx, ROOT + route, input) });
   function text(tag, value) { const node = doc.createElement(tag); node.textContent = value; return node; }
   function render() {
     const ctx = context(); model.session(ctx);
+    const manage = doc.getElementById("userWecomManage");
+    if (manage) manage.hidden = ctx.role !== "admin";
     const identity = ctx.userId && ctx.token ? ctx.userId : "";
     if (displayedSession !== identity) { displayedSession = identity; message = ""; phone.value = ""; remarkName.value = ""; description.value = ""; selectedSlots.clear(); }
     if (displayedDevice !== ctx.deviceId) { displayedDevice = ctx.deviceId; phone.value = ""; remarkName.value = ""; description.value = ""; message = ""; }
@@ -112,7 +204,7 @@ export function createWecomAutomationPanel({ context, document: doc = document, 
     button.querySelector("span").textContent = mode.value === "send" ? "填写备注并发送邀请一次" : "运行至发送前";
     phone.disabled = Boolean(pending || active) || ctx.role !== "admin";
     remarkName.disabled = phone.disabled; description.disabled = phone.disabled;
-    hint.textContent = ctx.role !== "admin" ? "仅管理员可运行企微任务。" : pending ? (original ? `原任务：${wecomStatusLabel(original)}。同一台手机请等待当前任务结束。` : "提交结果暂未确认，正在查找原请求，请勿重新提交。") : !state.loaded ? (message || "请刷新读取企微应用和任务状态。") : !device ? "这台手机不在本轮8台范围内。" : message || (!device.available ? "手机占用或离线，请空闲后再试。" : (mode.value === "send" ? "发送模式：按表单更新备注名，保存回读后发送一次；结果不明不会重发。" : "只搜索并核对备注，停在发送邀请前。"));
+    hint.textContent = ctx.role !== "admin" ? "仅管理员可运行企微任务。" : pending ? (original ? `原任务：${wecomStatusLabel(original)}。同一台手机请等待当前任务结束。` : "提交结果暂未确认，正在查找原请求，请勿重新提交。") : !state.loaded ? (message || "请刷新读取企微应用和任务状态。") : !device ? "这台手机未启用企微接单。" : message || (!device.available ? "手机暂不可用，请检查在线、占用和执行器状态。" : (mode.value === "send" ? "发送模式：按表单更新备注名，保存回读后发送一次；结果不明不会重发。" : "只搜索并核对备注，停在发送邀请前。"));
     history.replaceChildren();
     const tasks = state.tasks.filter(t => t.deviceId === ctx.deviceId);
     for (const task of tasks) {

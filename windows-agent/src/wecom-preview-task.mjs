@@ -77,12 +77,15 @@ export async function runWecomPreviewTask(task, { config, agentDir, signal, spaw
   const physical = task.payload?.physicalCleanup === undefined ? null : createPhysicalLifecycle(task, { config,
     remainingMs: action => (action === 'host' ? 230_000 : 245_000) - (performance.now() - startedAt),
     ...(cleanupRequest ? { request: cleanupRequest } : {}) });
+  if (task.payload.runtimeMain !== undefined && (task.payload.runtimeMain !== true || !physical ||
+      task.payload.appSlot !== "main" || task.payload.androidUser !== 0)) throw new Error("invalid_wecom_runtime_binding");
   const payload = { taskId: task.taskId, deviceId: task.deviceId, serial: task.adbSerial,
     deviceNumber: task.payload.deviceNumber, androidUser: task.payload.androidUser,
     ...(task.payload.appSlot === undefined ? {} : { appSlot: task.payload.appSlot }),
     ...(task.payload.remarkName === undefined ? {} : { remarkName: task.payload.remarkName }),
     ...(task.payload.description === undefined ? {} : { description: task.payload.description }),
     ...(task.payload.requireRemarkPhone === true ? {requireRemarkPhone:true} : {}),
+    ...(task.payload.runtimeMain === true ? {runtimeMain:true} : {}),
     ...(physical && task.payload.reusePoco === true ? { reusePoco: true } : {}),
     phoneNumber: task.payload.phoneNumber, previewOnly: !sending, mode: sending ? "send" : "preview",
     ...(sending ? { claimDirectory: path.join(agentDir, "data", "wecom-send-claims") } : {}),
