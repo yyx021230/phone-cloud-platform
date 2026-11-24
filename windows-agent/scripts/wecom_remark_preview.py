@@ -6,6 +6,7 @@ The original run_preview remains available for previews without remark writes.
 """
 from dataclasses import dataclass
 import math
+import re
 import time
 import wecom_invite_preview as w
 
@@ -153,18 +154,14 @@ def resolve_remark(action, screen, phone, context=None):
 
 class PocoRemarkDriver(w.PocoPreviewDriver):
     """Dedicated adapter; fresh page, live attributes and real lease per write."""
-    def _settle_unchanged_remark(self, action, expected, fresh, phone, context, check_budget):
-        # Observe before any write. The existing action below still inspects the
-        # live control, deadline and lease immediately before issuing it.
-        if action not in ("fill_remark", "fill_description", "save_remark") or not remark_phone_matches(expected, phone):
-            raise w.PreActionChanged("page_changed_before_action")
-        layout = remark_layout(expected)
-        target = resolve_remark(action, expected, phone, context)
+    def _settle_target(self, expected, fresh, target, resolve, check_budget, protected=()):
+        # Reads only. The action still has to resolve and check the live selector.
+        known_nodes = set(expected.nodes)
+        controls = (target, *protected)
         for _ in range(3):
             w.guard(fresh)
-            if (remark_layout(fresh) != layout or values(fresh) != context.expected
-                    or resolve_remark(action, fresh, phone, context) != target
-                    or any(n.visible and n not in expected.nodes and _could_cover(n, target)
+            if (resolve(fresh) != target
+                    or any(n.visible and n not in known_nodes and any(_could_cover(n, control) for control in controls)
                            for n in fresh.nodes)):
                 break
             check_budget()
@@ -177,7 +174,48 @@ class PocoRemarkDriver(w.PocoPreviewDriver):
             fresh = confirmed
         raise w.PreActionChanged("page_changed_before_action")
 
+    def _settle_unchanged_remark(self, action, expected, fresh, phone, context, check_budget):
+        if action not in ("fill_remark", "fill_description", "save_remark", "close_remark") or not remark_phone_matches(expected, phone):
+            raise w.PreActionChanged("page_changed_before_action")
+        layout = remark_layout(expected)
+        target = resolve_remark(action, expected, phone, context)
+
+        def resolve(page):
+            if remark_layout(page) == layout and values(page) == context.expected:
+                return resolve_remark(action, page, phone, context)
+            return None
+
+        protected = editors(expected) if action == "close_remark" else ()
+        return self._settle_target(expected, fresh, target, resolve, check_budget, protected)
+
+    def _open_invitation_preview(self, expected, phone, check_budget):
+        try:
+            return super().apply("open_preview", expected, phone, check_budget)
+        except w.PreActionChanged as error:
+            if str(error) != "page_changed_before_action":
+                raise
+
+        def resolve(page):
+            if page.has(w.DUAL_ACCOUNT_HINT):
+                raise w.PreActionChanged("page_changed_before_action")
+            for node in page.nodes:
+                if not node.visible:
+                    continue
+                number = re.fullmatch(r"(?:电话)?(1[3-9]\d{9})", re.sub(r"[\s-]", "", node.text))
+                if number and number[1] != phone:
+                    raise w.StopPreview("profile_phone_mismatch")
+            return w.resolve_action("open_preview", page, phone)
+
+        target = resolve(expected)
+        protected = tuple(n for n in expected.nodes if n.visible and (n.text or n.desc))
+        self._guard_host()
+        check_budget()
+        stable = self._settle_target(expected, self.snapshot(), target, resolve, check_budget, protected)
+        return super().apply("open_preview", stable, phone, check_budget)
+
     def apply(self, action, expected_screen, phone, check_budget=lambda: None, context=None):
+        if action == "open_preview":
+            return self._open_invitation_preview(expected_screen, phone, check_budget)
         if action not in REMARK_ACTIONS:
             return super().apply(action, expected_screen, phone, check_budget)
         fresh = self.snapshot()

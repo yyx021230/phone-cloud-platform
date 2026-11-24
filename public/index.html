@@ -160,8 +160,8 @@
             <form id="wecomBindingsForm">
               <div class="wa-fields">
                 <label>手机编号 <input name="deviceNumber" inputmode="numeric" pattern="[1-9][0-9]{0,2}" maxlength="3" autocomplete="off" required></label>
-                <label>企微登录手机号 <input name="wecomPhone" type="tel" inputmode="numeric" pattern="1[3-9][0-9]{9}" maxlength="11" autocomplete="off" required></label>
-                <label>企微昵称 <input name="wecomName" maxlength="80" autocomplete="off" required></label>
+                <label>企微登录手机号 <input name="wecomPhone" type="tel" inputmode="numeric" pattern="1[3-9][0-9]{9}" maxlength="11" autocomplete="off"></label>
+                <label>企微昵称 <input name="wecomName" maxlength="80" autocomplete="off"></label>
               </div>
               <p class="wa-notice" id="wecomBindingsStatus" role="status"></p>
               <footer><button class="wa-primary" type="submit" value="enable" disabled>保存并启用</button><button class="ghost-button" type="submit" value="pause" formnovalidate disabled>停用接单</button></footer>
@@ -1037,6 +1037,6 @@
     </main>
 
     <script type="module" src="./vendor/screen-control.js?v=20260828-receiver-feedback-v1"></script>
-    <script type="module" src="./app.js?v=20261123-wecom-bindings-console"></script>
+    <script type="module" src="./app.js?v=20261123-wecom-bindings-console-retirement-20261124"></script>
   </body>
 </html>

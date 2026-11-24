@@ -536,10 +536,10 @@ async function routeApi(req, res, url) {
   if (bindingRoute && (req.method === "GET" && !bindingRoute[1] || req.method === "PUT" && bindingRoute[1])) {
     requireAuth(req, ["admin"]);
     res.setHeader("Cache-Control", "no-store");
-    const { revision, bindings } = req.method === "PUT"
+    const { revision, bindings, disabledLegacy } = req.method === "PUT"
       ? await wecomDeviceBindings.update(bindingRoute[1], await readJson(req))
       : wecomDeviceBindings.snapshot();
-    return json(res, 200, { revision, bindings });
+    return json(res, 200, { revision, bindings, disabledLegacy });
   }
   const wecomAdminRoute = url.pathname.match(/^\/api\/v1\/admin\/wecom\/tasks(?:\/([A-Za-z0-9_-]{1,100}))?$/);
   if (wecomAdminRoute && req.method === "GET") {
@@ -594,7 +594,7 @@ async function routeApi(req, res, url) {
   if (url.pathname === '/api/v1/user/automation/wecom-cps-devices' && req.method === 'GET') {
     requireAuth(req,['admin']);
     res.setHeader("Cache-Control", "no-store");
-    const { registry, revision, bindings } = wecomDeviceBindings.snapshot();
+    const { registry, revision, bindings, disabledLegacy } = wecomDeviceBindings.snapshot();
     const devices=[];
     for(const device of state.devices) {
       try {
@@ -605,7 +605,7 @@ async function routeApi(req, res, url) {
             agent?.wecomRemarkPhoneProtocol==='verified-v1' && age>=0 && age<WINDOWS_AGENT_ONLINE_MS});
       }catch{/* Only exact configured physical identities. No lock expiry or recovery. */}
     }
-    return json(res,200,{devices,revision,bindings});
+    return json(res,200,{devices,revision,bindings,disabledLegacy});
   }
   const simpleInvitationSubmit = url.pathname === "/api/v1/wecom/customer-invitations" && req.method === "POST";
   if ((url.pathname === "/api/v1/user/automation/wecom-preview-tasks" && ["GET", "POST"].includes(req.method)) || simpleInvitationSubmit) {

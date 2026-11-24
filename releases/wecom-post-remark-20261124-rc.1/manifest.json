@@ -1,0 +1,19 @@
+{
+  "status": "local_candidate",
+  "sourceBaseline": "f2235e3625c243c8d4ffbcd72e25300058303fe6",
+  "productionHotpatchBaseline": "wecom-dual-remark-20261123-deployed.1",
+  "file": {
+    "windowsPath": "scripts/wecom-search-stability-20261123-rc1/wecom_remark_preview.py",
+    "baselineSha256": "71c47f2aa3878d56c3c932bb6e743af8f813071c6d3f6cc0bce195db87f578f4",
+    "candidateSha256": "7444354450b8df453872e829ef80f50a110cdf285de28b9f82dfb71d48657df7"
+  },
+  "verifiedRuntimeDependencies": {
+    "wecom_platform_preview.py": "154c10b0b6d5c1841d3ca2ba8008c9d82eaddc3fa0945c52f29ae8c342ca07fd",
+    "wecom-search-stability-20261123-rc1/wecom_invite_preview.py": "4a9d8c3904210a9b53969ea8da2cbc7040756c93b11f15bf57723d0ac8fbd188"
+  },
+  "originalCpsLeadIds": [
+    "181894",
+    "182238"
+  ],
+  "commonWorkflowSha256": "0a06c335eb36a017fc84bfdd4b067dedee27041e88ad746963f02f1f9a532e2b"
+}

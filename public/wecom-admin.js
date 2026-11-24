@@ -1,4 +1,4 @@
-import { mountWecomBindings, wecomSlotLabel } from "./wecom-automation-ui.js?v=20261123-wecom-bindings-console";
+import { mountWecomBindings, wecomSlotLabel } from "./wecom-automation-ui.js?v=20261124-wecom-legacy-retirement";
 
 const taskStates = {
   queued: "排队中", running: "执行中", sent: "邀请已发送", already_contact: "已是好友",
@@ -74,9 +74,10 @@ export function mountWecomAdmin(host, { context, fetchImpl = fetch } = {}) {
     }
     const rows = phones.map(phone => {
       const binding = bindings.get(phone.deviceNumber);
-      const registered = Boolean(binding || phone.wecomAllowed || phone.unavailableReason === "device_number_conflict");
-      const available = phone.available === true && binding?.enabled !== false;
-      return { phone, binding, registered, available };
+      const legacyPaused = registry.disabledLegacy?.includes(phone.deviceNumber);
+      const registered = !legacyPaused && Boolean(binding || phone.wecomAllowed || phone.unavailableReason === "device_number_conflict");
+      const available = !legacyPaused && phone.available === true && binding?.enabled !== false;
+      return { phone, binding, legacyPaused, registered, available };
     });
     const enabled = new Set(rows.filter(row => row.registered && row.binding?.enabled !== false).map(row => row.phone.deviceNumber));
     const available = rows.filter(row => row.available).length;
@@ -93,11 +94,11 @@ export function mountWecomAdmin(host, { context, fetchImpl = fetch } = {}) {
       (filter !== "blocked" || !row.available) && (!search || [row.phone.deviceNumber, row.binding?.wecomName, row.binding?.wecomPhone]
         .some(value => String(value || "").toLowerCase().includes(search))));
     visible.sort((a, b) => Number(a.phone.deviceNumber) - Number(b.phone.deviceNumber));
-    deviceRows.innerHTML = visible.map(({ phone, binding, registered, available }) => {
-      const stopped = binding?.enabled === false;
+    deviceRows.innerHTML = visible.map(({ phone, binding, legacyPaused, registered, available }) => {
+      const stopped = legacyPaused || binding?.enabled === false;
       const state = stopped ? badge("已停用") : available ? badge("可接单", "good") : phone.busy ? badge("占用中", "hold")
         : !phone.online ? badge("离线", "bad") : badge(registered ? "暂不可用" : "未绑定");
-      const bindingName = binding ? stopped ? "已停用" : "已启用" : registered ? "原名单" : "未登记";
+      const bindingName = stopped ? "已停用" : binding ? "已启用" : registered ? "原名单" : "未登记";
       const slots = phone.appSlots || [];
       const account = binding ? `<strong>${escape(binding.wecomName)}</strong><small>${escape(binding.wecomPhone)} · 主号</small>`
         : slots.length ? escape(slots.map(slot => wecomSlotLabel(slot.appSlot)).join(" / ")) : "—";

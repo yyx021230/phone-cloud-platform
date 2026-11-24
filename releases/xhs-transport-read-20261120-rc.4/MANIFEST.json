@@ -1,0 +1,20 @@
+{
+  "version": "xhs-transport-read-20261120-rc.4",
+  "lastObservedProductionCollectorSha256": "24d465bc55181b7f08dc019b2d0a2ddf7d0e785409de3e16b4bfad7b1703c15d",
+  "parentCandidateSha256": "77161548763da7310a02a38f3f90a642efa4cd2994455ab3822aced9d665ade2",
+  "collectorSha256": "bbb9f236f2856012585ded21f8f197771277334e1853be066312b2bd7746cd16",
+  "rollbackPath": "releases/xhs-oppo-dialog-20261118-rc.2/files/小红书数据同步.py",
+  "scope": {"phone": "141", "slot": "app1", "accountName": "车圈真话局"},
+  "verification": {
+    "targetedPassed": 26,
+    "fixtureComparisons": {
+      "compared": 246,
+      "passedOnBoth": 240,
+      "sameExistingFailures": 6,
+      "newFailures": 0
+    },
+    "archivedNativeWindowAndLaunchReceiptReplayPassed": true,
+    "newCandidateOriginalDeviceRun": false
+  },
+  "deployed": false
+}

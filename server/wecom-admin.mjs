@@ -12,6 +12,7 @@ function leadId(job) {
 
 function outcome(job, preview) {
   if (job.status === "queued" || job.status === "running") return job.status;
+  if (preview.result.addFriendLimitConfirmed === true) return "failed";
   if (preview.result.invitationRequestConfirmed === true) return "sent";
   if (preview.result.code === "already_contact" && preview.result.sendStatus === "not_attempted") return "already_contact";
   if (job.status === "stalled" || previewSendState(job) === "unknown" || preview.result.remarkSaveStatus === "unknown") return "needs_review";

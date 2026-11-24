@@ -1,0 +1,60 @@
+{
+  "scope": "read-only audit of actual daily results",
+  "daily": [
+    {
+      "date": "2026-11-23",
+      "roster": 137,
+      "complete": 84,
+      "eligible": 102,
+      "notes": 1619,
+      "strictRate": 82.35,
+      "loggedOut": 15,
+      "failedTechnicalOrUnresolved": 18,
+      "skippedReasons": {
+        "device_offline": 20
+      },
+      "fullRetries": 3,
+      "preDeviceRequeues": 5,
+      "engineSha256": "1707ed93059ffc371a35211f5bfa0602434290de21521ea096e1b2623a10e255"
+    },
+    {
+      "date": "2026-11-24",
+      "roster": 137,
+      "complete": 75,
+      "eligible": 94,
+      "notes": 1434,
+      "strictRate": 79.79,
+      "loggedOut": 12,
+      "failedTechnicalOrUnresolved": 19,
+      "skippedReasons": {
+        "device_offline": 31
+      },
+      "fullRetries": 1,
+      "preDeviceRequeues": 5,
+      "engineSha256": "6bb7db2ef49d9f9c2f9098bbc7005a3015090280e511c9923a5c46aa4f6419b0"
+    }
+  ],
+  "sameEligibleSlots": 86,
+  "sameEligibleCompleted": [
+    75,
+    70
+  ],
+  "sameConfiguredBindings": 137,
+  "oldJournalBlocks": 12,
+  "oldJournalPhones": 7,
+  "verified103JournalOrigin": {
+    "day": "2026-11-21",
+    "appSlot": "app2"
+  },
+  "yesterdaySuccessTodayTechnical": [
+    "4/app1",
+    "79/app1",
+    "99/app1",
+    "99/app2",
+    "125/app1"
+  ],
+  "liveWindowsConsumerSha256": "e1c6812a079ff078492797fb5d928b731675cf68ef20f87e93ad768733c79ffe",
+  "batchCompletedAt": "2026-11-24T06:04:43.014000+08:00",
+  "offlineContinuousStateProven": false,
+  "sourceSha256": "5da09f918fc4b409b7558c66bf0021935cd898ec311b1e1f5fc38d4c38d3e956"
+}

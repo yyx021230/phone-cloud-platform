@@ -13,6 +13,14 @@ CONTEXT = dict(taskId='confirmation-wait', androidUser=0, operationFingerprint='
 READY = dict(status='ready_before_send', remarkPrepared=True,
              remarkSaveStatus='confirmed', remarkPhoneSet=True)
 BLANK = w.Screen(w.PACKAGE, ())
+NATIVE_LIMIT = w.Screen(w.PACKAGE, (
+    w.Node('android.widget.TextView', text='添加好友过于频繁，当前功能暂时被限制',
+           name=w.PACKAGE + ':id/message_v2', position=(.50, .48), size=(.66, .05)),
+    w.Node('android.widget.TextView', text='取消', name=w.PACKAGE + ':id/action_left',
+           position=(.44, .58), size=(.25, .046)),
+    w.Node('android.widget.Button', text='确定', name=w.PACKAGE + ':id/action_right',
+           position=(.73, .58), size=(.25, .046)),
+))
 
 
 class Clock:
@@ -129,6 +137,49 @@ class ConfirmationWaitTests(unittest.TestCase):
             self.assertEqual(out['code'], code)
             self.assertNotIn('invitationRequestConfirmed', out)
             self.assertEqual(d.inputs, 1)
+
+    def test_200_native_limit_without_old_resource_ids_has_failure_proof(self):
+        system = replace(NATIVE_LIMIT, nodes=tuple(replace(n, name='android:id/' + resource)
+                         for n, resource in zip(NATIVE_LIMIT.nodes, ('message', 'button2', 'button1'))))
+        for frames in ([NATIVE_LIMIT], [PREVIEW, BLANK, NATIVE_LIMIT], [system]):
+            d = Driver(Clock(), frames, click_error=True)
+            out = send(d)
+            self.assertEqual(out['code'], 'wecom_add_friend_too_frequent')
+            self.assertEqual(out['addFriendLimitProof'], 'wecom_system_dialog_v1')
+            self.assertIs(out['addFriendLimitConfirmed'], True)
+            self.assertIsNone(out['invitationSent'])
+            self.assertEqual((d.claims, d.inputs), (1, 1))
+
+    def test_similar_text_or_uncorroborated_dialog_cannot_create_limit_proof(self):
+        text_only = replace(NATIVE_LIMIT, nodes=NATIVE_LIMIT.nodes[:1])
+        moved_message = replace(NATIVE_LIMIT.nodes[0], position=(.5, .25))
+        wrong_geometry = replace(NATIVE_LIMIT, nodes=(moved_message, *NATIVE_LIMIT.nodes[1:]))
+        for frames in ([text_only], [wrong_geometry], [NATIVE_LIMIT, PROFILE]):
+            d = Driver(Clock(), frames)
+            out = send(d)
+            self.assertNotIn('addFriendLimitConfirmed', out)
+            self.assertNotIn('invitationRequestConfirmed', out)
+            self.assertEqual(out['sendStatus'], 'unknown')
+            self.assertEqual(d.inputs, 1)
+
+    def test_preexisting_dialog_and_lost_lease_cannot_confirm_limit_for_original_send(self):
+        class PreexistingDialog(Driver):
+            def snapshot(self):
+                return NATIVE_LIMIT
+
+        d = PreexistingDialog(Clock(), [])
+        out = send(d)
+        self.assertNotIn('addFriendLimitConfirmed', out)
+        self.assertEqual((d.claims, d.inputs), (0, 0))
+
+        d = Driver(Clock(), [NATIVE_LIMIT])
+        def budget():
+            if d.post_reads == 1:
+                d.revoked = True
+
+        out = send(d, budget)
+        self.assertNotIn('addFriendLimitConfirmed', out)
+        self.assertEqual(d.inputs, 1)
 
     def test_read_timeout_can_resample_without_reissuing_input(self):
         d = Driver(Clock(), [TimeoutError('synthetic read'), PROFILE]); out = send(d)

@@ -15,7 +15,9 @@ export function createPlatform({baseUrl,token,fetchImpl=fetch,mode='preview'}={}
     async inventory(){
       const [v,internal]=await Promise.all([call('GET','/api/v1/wecom/devices'),call('GET','/api/v1/user/automation/wecom-cps-devices')]);
       if(!Array.isArray(v.devices)||!Array.isArray(internal.devices)||!v.capacity||!['limit','active','remaining'].every(k=>Number.isSafeInteger(v.capacity[k])&&v.capacity[k]>=0))throw Error('cps_platform_inventory_invalid');
-      return {...v,revision:internal.revision,bindings:internal.bindings,devices:v.devices.map(d=>{const matches=internal.devices.filter(i=>i.deviceNumber===d.deviceNumber);return {...d,deviceId:matches.length===1?matches[0].deviceId:null,remarkPhoneReady:matches.length===1&&matches[0].cpsRemarkPhoneReady===true};})};
+      if(internal.disabledLegacy!==undefined&&(!Array.isArray(internal.disabledLegacy)||
+        internal.disabledLegacy.some(number=>typeof number!=='string'||!(/^[1-9]\d{0,2}$/).test(number))))throw Error('cps_platform_inventory_invalid');
+      return {...v,revision:internal.revision,bindings:internal.bindings,disabledLegacy:internal.disabledLegacy,devices:v.devices.map(d=>{const matches=internal.devices.filter(i=>i.deviceNumber===d.deviceNumber);return {...d,deviceId:matches.length===1?matches[0].deviceId:null,remarkPhoneReady:matches.length===1&&matches[0].cpsRemarkPhoneReady===true};})};
     },
     async submit(lead,configurationRevision){
       // Leads admitted before the format change have no marker and retain their original remark.

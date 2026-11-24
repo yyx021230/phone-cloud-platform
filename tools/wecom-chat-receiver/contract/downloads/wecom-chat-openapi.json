@@ -1,0 +1,968 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "CPS 企微聊天 API",
+    "version": "wecom-chat-api-20261116-rc.3",
+    "description": "本地候选，不代表生产开放；单绑定手机、一个已核验发送会话。请求签名公共字段在 requestBody。"
+  },
+  "servers": [
+    {
+      "url": "http://chat.example.invalid",
+      "description": "占位地址，替换为平台实际发放的 CHAT_BASE_URL"
+    }
+  ],
+  "paths": {
+    "/api/v1/chat/messages/send": {
+      "post": {
+        "operationId": "chat-send",
+        "summary": "提交回复",
+        "tags": [
+          "企微聊天"
+        ],
+        "description": "本地候选；JSON Body SHA256 拼接签名，不使用 Authorization 或查名 Header。同业务号重试重新签名，内容和会话保持。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "app_id": {
+                    "type": "string"
+                  },
+                  "timestamp": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "nonce": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{8,100}$"
+                  },
+                  "sign": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  },
+                  "conversation_id": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{24}$"
+                  },
+                  "client_message_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,100}$"
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100,
+                    "description": "单行；无首尾空格、控制/格式字符"
+                  }
+                },
+                "required": [
+                  "app_id",
+                  "timestamp",
+                  "nonce",
+                  "sign",
+                  "conversation_id",
+                  "client_message_id",
+                  "text"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "app_id": "cps-test",
+                "timestamp": 1794196800000,
+                "nonce": "demo_chat_send_001",
+                "sign": "950d64341adbdd213303434094905a81ce446c74bb5dcd8428009eddc2db38da",
+                "conversation_id": "0123456789abcdef01234567",
+                "client_message_id": "cps-chat-000001",
+                "text": "你好，已收到。"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "受理或返回原业务任务",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendResult"
+                },
+                "example": {
+                  "message_id": "00000000-0000-4000-8000-000000000003",
+                  "client_message_id": "cps-chat-000001",
+                  "conversation_id": "0123456789abcdef01234567",
+                  "status": "queued",
+                  "error": null
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "x-cps-body-signature": "SHA256(sorted nonempty fields excluding sign + &secret=secret)"
+      }
+    },
+    "/api/v1/chat/messages/query": {
+      "post": {
+        "operationId": "chat-query",
+        "summary": "查询回复结果",
+        "tags": [
+          "企微聊天"
+        ],
+        "description": "本地候选；JSON Body SHA256 拼接签名，不使用 Authorization 或查名 Header。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "app_id": {
+                    "type": "string"
+                  },
+                  "timestamp": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "nonce": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{8,100}$"
+                  },
+                  "sign": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  },
+                  "client_message_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,100}$"
+                  }
+                },
+                "required": [
+                  "app_id",
+                  "timestamp",
+                  "nonce",
+                  "sign",
+                  "client_message_id"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "app_id": "cps-test",
+                "timestamp": 1794196800000,
+                "nonce": "demo_chat_query_001",
+                "sign": "7712bf28e102868cc2322a514f0e1fa48b67d371a9ff8da34ec4300857aadcc5",
+                "client_message_id": "cps-chat-000001"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功读取；业务状态见正文",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendResult"
+                },
+                "example": {
+                  "message_id": "00000000-0000-4000-8000-000000000003",
+                  "client_message_id": "cps-chat-000001",
+                  "conversation_id": "0123456789abcdef01234567",
+                  "status": "client_confirmed",
+                  "error": null
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "x-cps-body-signature": "SHA256(sorted nonempty fields excluding sign + &secret=secret)"
+      }
+    },
+    "/api/v1/chat/conversations/sync": {
+      "post": {
+        "operationId": "chat-sync",
+        "summary": "读取缓存或提交后台回查",
+        "tags": [
+          "企微聊天"
+        ],
+        "description": "本地候选；JSON Body SHA256 拼接签名，不使用 Authorization 或查名 Header。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "app_id": {
+                    "type": "string"
+                  },
+                  "timestamp": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "nonce": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{8,100}$"
+                  },
+                  "sign": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  },
+                  "conversation_id": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{24}$"
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "cache",
+                      "background"
+                    ],
+                    "default": "cache"
+                  },
+                  "after_occurrence": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 20
+                  }
+                },
+                "required": [
+                  "app_id",
+                  "timestamp",
+                  "nonce",
+                  "sign",
+                  "conversation_id"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "app_id": "cps-test",
+                "timestamp": 1794196800000,
+                "nonce": "demo_chat_sync_001",
+                "sign": "66207d8ed7f5d85a97e18896f3198a8be6229adc6d44f5a2e15415c0c5583e47",
+                "conversation_id": "0123456789abcdef01234567",
+                "mode": "cache",
+                "after_occurrence": 17,
+                "limit": 20
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功读取；业务状态见正文",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CachedConversation"
+                },
+                "example": {
+                  "conversation_id": "0123456789abcdef01234567",
+                  "status": "cached",
+                  "checked_at": 1794196800.125,
+                  "messages": [],
+                  "latest_occurrence": 17,
+                  "next_after_occurrence": 17,
+                  "has_more": false,
+                  "timing_ms": {
+                    "server_ms": 1.2
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "先返回缓存与回查任务，不等于手机核对完成",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackgroundConversation"
+                },
+                "example": {
+                  "conversation_id": "0123456789abcdef01234567",
+                  "status": "cached",
+                  "checked_at": 1794196800.125,
+                  "messages": [],
+                  "latest_occurrence": 17,
+                  "next_after_occurrence": 17,
+                  "has_more": false,
+                  "refresh": {
+                    "id": "00000000-0000-4000-8000-000000000004",
+                    "status": "pending",
+                    "requested_at": 1794196810.125,
+                    "finished_at": null,
+                    "new_messages": null,
+                    "error": null
+                  },
+                  "timing_ms": {
+                    "server_ms": 1.8
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "错误码及恢复方法见完整文档；具体接口可能仅用其中部分状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "x-cps-body-signature": "SHA256(sorted nonempty fields excluding sign + &secret=secret)"
+      }
+    }
+  },
+  "webhooks": {
+    "messageReceived": {
+      "post": {
+        "operationId": "chat-message-event",
+        "summary": "平台回调 CPS（地址由 CPS 提供）",
+        "description": "先 HMAC-SHA256 验证原始 Body，再 event_id 去重落库。成功 ACK 才停止重投；不是发送任务状态回调。",
+        "security": [
+          {
+            "CallbackSignature": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-Event-ID",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MessageEvent"
+              },
+              "example": {
+                "event_id": "00000000-0000-4000-8000-000000000001",
+                "event_type": "message.received",
+                "message_id": "00000000-0000-4000-8000-000000000002",
+                "conversation_id": "0123456789abcdef01234567",
+                "device_number": "203",
+                "wecom_phone": "13900139000",
+                "user_name": "测试客户",
+                "lead_id": "123456",
+                "direction": "inbound",
+                "msg_type": "text",
+                "content": "你好",
+                "history_mode": "live",
+                "occurrence": 18,
+                "observed_at": 1794196800.125
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "持久化后在 2 秒请求超时前确认",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "accepted": {
+                      "const": true
+                    },
+                    "event_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "accepted",
+                    "event_id"
+                  ]
+                },
+                "example": {
+                  "accepted": true,
+                  "event_id": "00000000-0000-4000-8000-000000000001"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "SendResult": {
+        "type": "object",
+        "properties": {
+          "message_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "client_message_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,100}$"
+          },
+          "conversation_id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{24}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "preparing",
+              "send_claimed",
+              "client_confirmed",
+              "failed_before_send",
+              "unknown"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "message_id",
+          "client_message_id",
+          "conversation_id",
+          "status",
+          "error"
+        ]
+      },
+      "MessageEvent": {
+        "type": "object",
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "event_type": {
+            "type": "string",
+            "enum": [
+              "message.received",
+              "message.outbound_observed",
+              "message.system_observed"
+            ]
+          },
+          "message_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "conversation_id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{24}$"
+          },
+          "device_number": {
+            "type": "string"
+          },
+          "wecom_phone": {
+            "type": "string"
+          },
+          "user_name": {
+            "type": "string"
+          },
+          "lead_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "inbound",
+              "outbound",
+              "system"
+            ]
+          },
+          "msg_type": {
+            "type": "string",
+            "enum": [
+              "text",
+              "voice",
+              "mini_program",
+              "attachment",
+              "system_card"
+            ]
+          },
+          "content": {
+            "type": "string"
+          },
+          "history_mode": {
+            "type": "string",
+            "enum": [
+              "backfill",
+              "live"
+            ]
+          },
+          "occurrence": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "observed_at": {
+            "type": "number",
+            "description": "Unix 秒，平台观察时间，可含小数"
+          },
+          "media_status": {
+            "type": "string",
+            "enum": [
+              "not_collected"
+            ]
+          },
+          "display_texts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "attachment_kind": {
+            "type": "string",
+            "enum": [
+              "card",
+              "visual"
+            ]
+          },
+          "duration_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "transcript": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "event_id",
+          "event_type",
+          "message_id",
+          "conversation_id",
+          "device_number",
+          "wecom_phone",
+          "user_name",
+          "lead_id",
+          "direction",
+          "msg_type",
+          "content",
+          "history_mode",
+          "occurrence",
+          "observed_at"
+        ]
+      },
+      "Refresh": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "synced",
+              "failed"
+            ]
+          },
+          "requested_at": {
+            "type": "number"
+          },
+          "finished_at": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "new_messages": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "requested_at",
+          "finished_at",
+          "new_messages",
+          "error"
+        ]
+      },
+      "CachedConversation": {
+        "type": "object",
+        "properties": {
+          "conversation_id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{24}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "cached"
+            ]
+          },
+          "checked_at": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageEvent"
+            }
+          },
+          "latest_occurrence": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "next_after_occurrence": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "timing_ms": {
+            "type": "object",
+            "properties": {
+              "server_ms": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "server_ms"
+            ]
+          }
+        },
+        "required": [
+          "conversation_id",
+          "status",
+          "checked_at",
+          "messages",
+          "latest_occurrence",
+          "next_after_occurrence",
+          "has_more",
+          "timing_ms"
+        ]
+      },
+      "BackgroundConversation": {
+        "type": "object",
+        "properties": {
+          "conversation_id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{24}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "cached"
+            ]
+          },
+          "checked_at": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageEvent"
+            }
+          },
+          "latest_occurrence": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "next_after_occurrence": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "timing_ms": {
+            "type": "object",
+            "properties": {
+              "server_ms": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "server_ms"
+            ]
+          },
+          "refresh": {
+            "$ref": "#/components/schemas/Refresh"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "status",
+          "checked_at",
+          "messages",
+          "latest_occurrence",
+          "next_after_occurrence",
+          "has_more",
+          "timing_ms",
+          "refresh"
+        ]
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ]
+      }
+    },
+    "securitySchemes": {
+      "CallbackSignature": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Chat-Signature",
+        "description": "独立回调密钥对原始 HTTP Body 计算 HMAC-SHA256 小写十六进制；不是请求 Body 签名"
+      }
+    }
+  }
+}

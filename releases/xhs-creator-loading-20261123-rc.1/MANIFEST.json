@@ -1,0 +1,22 @@
+{
+  "version": "xhs-creator-loading-20261123-rc.1",
+  "candidateSha256": "5c927b8ae06f3e2f35195284474cc021b75a4b340a41351d3d9c7e18eb06949e",
+  "parentCandidateSha256": "64fc1558335184476d44314ab4c7bad14fc4f21e81b7b7a128f9ed8985ccef3c",
+  "productionBaseSha256": "bbb9f236f2856012585ded21f8f197771277334e1853be066312b2bd7746cd16",
+  "rollbackPath": "releases/xhs-transport-read-20261120-rc.4/files/小红书数据同步.py",
+  "deployableFiles": [
+    "files/小红书数据同步.py"
+  ],
+  "verification": {
+    "targetedPassed": 11,
+    "inheritedPassed": 31,
+    "comparisonTestsPerVersion": 166,
+    "comparisonPassedOnBoth": 159,
+    "preexistingFailures": 6,
+    "existingTestsBlockedBySubprocessGuard": 1,
+    "newDifferences": 0,
+    "localSameConsumerTwoPythonLoadsVerified": true,
+    "originalDeviceVerified": false
+  },
+  "deployed": false
+}

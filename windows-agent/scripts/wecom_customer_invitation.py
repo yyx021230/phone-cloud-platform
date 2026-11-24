@@ -14,6 +14,7 @@ import wecom_invite_preview as w
 
 INVITATION_ACKS = frozenset(('已发送好友申请', '好友申请已发送', '已成功发送好友申请',
                             '添加申请已发送', '申请已发送', '邀请已发送', '已发送添加邀请'))
+NATIVE_RATE_LIMIT = '添加好友过于频繁，当前功能暂时被限制'
 TEXT_TOAST = re.compile(
     r'TextToastRecord\{([a-f0-9]+) token=([^\r\n]+?) '
     r'packageName=com\.tencent\.wework text=([^\r\n]+) duration=[01]\}'
@@ -99,6 +100,49 @@ def _read_timeout(error):
             and str(error) == 'wecom_rpc_delivery_unknown_no_replay')
 
 
+def _native_rate_limit_dialog(screen):
+    if screen.package != w.PACKAGE:
+        return False
+    namespace = w.PACKAGE + ':id/'
+    messages = [n for n in screen.nodes if n.visible and n.kind == 'android.widget.TextView'
+                and (n.name.startswith(namespace) or n.name == 'android:id/message') and n.text == NATIVE_RATE_LIMIT]
+    if len(messages) != 1:
+        return False
+    message = messages[0]
+    x, y = message.position
+    width, height = message.size
+    if not (.40 <= x <= .60 and .36 <= y <= .60 and .44 <= width <= .82 and .022 <= height <= .12):
+        return False
+    # The 200 dialog has a centered message and two adjacent native actions.
+    # Accept new resource IDs for that layout, not the same text in a list or profile.
+    actions = screen.matching(lambda n:
+        (n.name.startswith(namespace) or n.name in ('android:id/button1', 'android:id/button2', 'android:id/button3'))
+        and n.kind in ('android.widget.Button', 'android.widget.TextView')
+        and bool(n.text or n.desc) and .12 <= n.size[0] <= .34 and .025 <= n.size[1] <= .095
+        and .24 <= n.position[0] <= .86 and .045 <= n.position[1] - y <= .16)
+    return len(actions) == 2 and (
+        .16 <= abs(actions[0].position[0] - actions[1].position[0]) <= .44
+        and abs(actions[0].position[1] - actions[1].position[1]) <= .02
+        and abs(actions[0].size[0] - actions[1].size[0]) <= .07
+        and abs(actions[0].size[1] - actions[1].size[1]) <= .025)
+
+
+def _guard_post_send(driver, page, check_budget, *, click_issued, until):
+    w.guard(page)
+    if not click_issued or not _native_rate_limit_dialog(page):
+        return
+    driver._guard_host(); check_budget()
+    if time.monotonic() < until:
+        fresh = _post_send_snapshot(driver)
+        driver._guard_host(); check_budget()
+        if time.monotonic() < until:
+            w.guard(fresh)
+            if fresh == page:
+                raise w.StopPreview('wecom_add_friend_too_frequent')
+    # A partial observation must not be overridden by navigation-based success.
+    raise w.StopPreview('invitation_click_issued_delivery_unknown')
+
+
 def _await_send_confirmation(driver, first, check_budget, phone, context, *, click_issued, until):
     """Resample only; never re-enter claim, click, navigation or remark editing."""
     if click_issued is not True:
@@ -121,7 +165,7 @@ def _await_send_confirmation(driver, first, check_budget, phone, context, *, cli
                 read_failures += 1
                 page, prior_ack = None, None
         if page is not None:
-            w.guard(page)  # A later login/captcha/limit must not become success.
+            _guard_post_send(driver, page, check_budget, click_issued=True, until=until)
             driver._guard_host(); check_budget()
             if time.monotonic() >= until:
                 break
@@ -164,7 +208,7 @@ def send_once(driver, prepared, claim, check_budget, observe_application_ack=Fal
     try:
         check_budget()
         page = driver.snapshot(); w.guard(page)
-        if observe_application_ack and application_ack(page):
+        if _native_rate_limit_dialog(page) or (observe_application_ack and application_ack(page)):
             raise w.StopPreview('invitation_result_already_present')
         w.unique(page.matching(lambda n: n.labeled(w.SEND)))
         if driver.snapshot() != page:
@@ -218,7 +262,7 @@ def send_once(driver, prepared, claim, check_budget, observe_application_ack=Fal
                 if not valid_evidence(evidence) and not (use_return and click_issued and _read_timeout(error)):
                     raise
             if after is not None:
-                w.guard(after)
+                _guard_post_send(driver, after, check_budget, click_issued=click_issued, until=confirmation_until)
             returned={}
             if use_return and after is not None and time.monotonic() < confirmation_until:
                 driver._guard_host();check_budget()

@@ -67,6 +67,7 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   for (const [number,row] of Object.entries(pool)) await request("PUT", `/api/v1/devices/${encodeURIComponent("adb:"+row.serial)}`, admin, { listingStatus: "listed", deviceName: number });
   await request('PUT','/api/v1/devices/adb%3Afixture-extra',admin,{listingStatus:'listed',deviceName:'67'});
   const discovery='/api/v1/wecom/devices';
+  const bindingPath='/api/v1/wecom/device-bindings';
   await request('GET',discovery,'',undefined,401);await request('GET',discovery,user,undefined,401);
   await request('GET',discovery+'?onlineOnly=invalid',admin,undefined,400);
   const fullInventory=await request('GET',discovery,admin);
@@ -141,6 +142,14 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   assert.equal(done.result.errorInfo,undefined);
   const replay=await request("POST",route,admin,input,200);assert.equal(replay.task.jobId,done.jobId);
   await request("POST",route,admin,{...cloneInput,appSlot:"main",requestId:"request_same_phone_main"},409);
+  const originalBinding=(await request("GET",bindingPath,admin)).revision;
+  const pausedClone=await request("PUT",bindingPath+"/155",admin,{revision:originalBinding,enabled:false});
+  assert.deepEqual(pausedClone.disabledLegacy,["155"]);
+  await request("POST",route,admin,{...cloneInput,requestId:"request_while_legacy_paused"},403);
+  assert.equal((await request("GET",cloneLease,agent)).valid,true,"stopping new work preserves the original clone lease");
+  assert.equal((await request("POST",route,admin,cloneInput,200)).task.jobId,clone.jobId);
+  const restoredClone=await request("PUT",bindingPath+"/155",admin,{revision:pausedClone.revision,enabled:true});
+  assert.deepEqual(restoredClone.disabledLegacy,[]);
   const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=", "base64");
   const eventsPath = "/api/v1/windows-agent-tasks/" + clonePicked.taskId + "/events";
   await request("POST", eventsPath, agent, { phase: "finish", level: "warn", errorCode: "remark_persistence_unconfirmed",
@@ -347,8 +356,12 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   // A real fixed-vocabulary native frequency proof maps only this member's failure.
   await request('GET',cpsPoll,agent);assert.equal((await cpsCall(ROUTES.dispatch,{...lead,lead_id:3n,phone:'13900139002'})).success,true);
   await cpsService.tick();const limited=(await request('GET',cpsPoll,agent)).task;
-  await request('POST',`/api/v1/windows-agent-tasks/${limited.taskId}/status`,agent,{status:'failed',result:{previewStatus:'blocked',previewCode:'wecom_add_friend_too_frequent',invitationSent:false,sendStatus:'not_attempted',addFriendLimitConfirmed:true,addFriendLimitProof:'wecom_system_dialog_v1'}});
+  await request('POST',`/api/v1/windows-agents/fixture-agent/wecom-preview-tasks/${limited.taskId}/send-claim`,agent,{},201);
+  await request('POST',`/api/v1/windows-agent-tasks/${limited.taskId}/status`,agent,{status:'failed',result:{previewStatus:'blocked',previewCode:'wecom_add_friend_too_frequent',invitationSent:null,sendStatus:'unknown',remarkSaveStatus:'confirmed',addFriendLimitConfirmed:true,addFriendLimitProof:'wecom_system_dialog_v1'}});
   cpsNow+=2001;await cpsService.tick();await cpsService.tick();assert.equal(callbackRows[2].result,'failed');assert.equal(callbackRows[2].fail_reason,'添加好友过于频繁');
+  const limitJob=cpsStore.snapshot().leads.find(l=>l.leadId==='3').jobId;
+  const limitDetail=await request('GET','/api/v1/admin/wecom/tasks/'+limitJob,admin);
+  assert.equal(limitDetail.state,'failed');
   // CPS discovery/admission must preserve an existing real lookup session and
   // its physical lock, while a different idle phone can still accept CPS work.
   await request('GET',cpsPoll,agent); // Refresh the upgraded Agent after the legacy cleanup fixture's poll.
@@ -453,13 +466,16 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   assert.deepEqual((await request('GET','/api/v1/device-locks',admin)).locks.filter(l=>l.deviceId==='adb:'+pool['59'].serial&&l.status==='active'),locksBefore);
   t.diagnostic(JSON.stringify({contract:'CPS-v0.4-single-account',exchanges:exchange,executionAccounts:3,physicalTasks:4,mainAndroidUser:0,duplicateDispatchReused:true,callbackAttempts:4,callback500RetriedOnlyNotification:true,ordinaryFailurePreserved:true,phoneReleasedAfterFailure:true,lookupLockPreserved:true,syntheticAgent:true,realInvitations:0}));
 
-  const bindingPath = '/api/v1/wecom/device-bindings';
   await request('GET',bindingPath,user,undefined,401);
   await request('POST','/api/v1/windows-agents/fixture-agent/devices/sync',agent,{
     agent:{agentId:'fixture-agent'},devices:[...Object.values(pool).map(d=>({adbSerial:d.serial,state:'device',model:'Fixture'})),
-      {adbSerial:'fixture-extra',state:'device',model:'Fixture'}]
+      {adbSerial:'fixture-extra',state:'device',model:'Fixture'},
+      {adbSerial:'fixture-204',state:'device',model:'Fixture'},
+      {adbSerial:'fixture-201',state:'device',model:'Fixture'}]
   });
   await request('PUT','/api/v1/devices/adb%3Afixture-extra',admin,{listingStatus:'listed',deviceName:'203'});
+  await request('PUT','/api/v1/devices/adb%3Afixture-204',admin,{listingStatus:'listed',deviceName:'204'});
+  await request('PUT','/api/v1/devices/adb%3Afixture-201',admin,{listingStatus:'listed',deviceName:'201'});
   const beforeBinding=(await request('GET',bindingPath,admin)).revision;
   const newAccount={revision:beforeBinding,enabled:true,wecomPhone:'19900000203',wecomName:'测试主号'};
   await request('PUT',bindingPath+'/203',user,newAccount,401);
@@ -470,7 +486,8 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
 
   const runtimeDir=await fs.mkdtemp(path.join(os.tmpdir(),'cps-runtime-bindings-'));
   const runtimeStore=await createStore({file:path.join(runtimeDir,'journal.json')});
-  const runtimeCps=createService({store:runtimeStore,clients:new Map([['fixture_single_main',clients.get('fixture_single_main')]]),
+  const extendedClient={...clients.get('fixture_single_main'),acceptCustomerNotFound:true};
+  const runtimeCps=createService({store:runtimeStore,clients:new Map([['fixture_single_main',extendedClient]]),
     platform:createPlatform({baseUrl:base,token:admin,mode:'send'}),clock:()=>cpsNow});
   const runtimeBridge=createHttpServer(runtimeCps);
   await listen(runtimeBridge);
@@ -521,5 +538,41 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   assert.ok(reenabled.bindings[0].enabled);
   const reopened=(await runtimeCall(docPaths.devices,{})).result.devices.find(d=>d.device_number==='203');
   assert.equal(reopened.available,true);
+  const absentLead={...runtimeLead,lead_id:1000402,phone:'13800138402'};
+  assert.equal((await runtimeCall(docPaths.dispatch,absentLead)).success,true);
+  await runtimeCps.tick();
+  const absentTask=(await request('GET',runtimePoll,agent)).task;
+  await request('POST',`/api/v1/windows-agent-tasks/${absentTask.taskId}/status`,agent,{status:'failed',
+    result:{previewStatus:'blocked',previewCode:'not_found',invitationSent:false,sendStatus:'not_attempted',remarkSaveStatus:'not_attempted',
+      diagnostic:{wecomExecution:{version:1,phase:'cleanup',failurePhase:'recipient_search',elapsedMs:240,
+        cleanupConfirmed:true,events:[]}}}});
+  cpsNow+=2001;await runtimeCps.tick();await runtimeCps.tick();
+  assert.deepEqual(callbackRows.filter(row=>row.lead_id===1000402n).map(({result,fail_reason})=>[result,fail_reason]),
+    [['failed','用户不存在']]);
+  assert.equal(runtimeStore.snapshot().leads.find(l=>l.leadId==='1000402').stage,'completed');
+  await request('GET',runtimePoll,agent); // The cleanup fixture polled with fewer capabilities.
+  assert.equal((await runtimeCall(docPaths.devices,{})).result.devices.find(d=>d.device_number==='203').available,true);
+  assert.equal((await runtimeCall(docPaths.dispatch,absentLead)).success,true);
+  await runtimeCps.tick();
+  assert.equal((await request('GET',runtimePoll,agent)).task,null);
+  let configuration=await request('PUT',bindingPath+'/204',admin,{...newAccount,revision:reenabled.revision,wecomPhone:'13900139204'});
+  configuration=await request('PUT',bindingPath+'/201',admin,{...newAccount,revision:configuration.revision,wecomPhone:'13900139201'});
+  const retiring=['23','25','43','59','93','145','155','157'];
+  const inventoryBefore=(await request('GET',discovery,admin)).devices;
+  const locksAtRetirement=(await request('GET','/api/v1/device-locks',admin)).locks;
+  for (const number of retiring) {
+    configuration=await request('PUT',bindingPath+'/'+number,admin,{revision:configuration.revision,enabled:false});
+  }
+  assert.deepEqual(configuration.disabledLegacy,retiring);
+  assert.deepEqual((await request('GET','/api/v1/device-locks',admin)).locks,locksAtRetirement);
+  const inventoryAfter=(await request('GET',discovery,admin)).devices;
+  assert.deepEqual(inventoryAfter.map(d=>d.deviceNumber),inventoryBefore.map(d=>d.deviceNumber));
+  const retained=['200','201','202','203','204'];
+  assert.deepEqual(inventoryAfter.filter(d=>d.wecomAllowed).map(d=>d.deviceNumber).sort(),retained);
+  const cpsAfter=(await runtimeCall(docPaths.devices,{})).result.devices;
+  assert.deepEqual(cpsAfter.filter(d=>d.accounts.length > 0).map(d=>d.device_number).sort(),retained);
+  await stop(); await start();
+  assert.deepEqual(await request('GET',bindingPath,admin),configuration,'legacy exclusions persist with dynamic main bindings');
+  assert.deepEqual((await request('GET','/api/v1/user/automation/wecom-preview-devices',admin)).devices.map(d=>d.deviceNumber).sort(),retained);
   }
 });

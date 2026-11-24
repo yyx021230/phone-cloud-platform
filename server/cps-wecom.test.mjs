@@ -12,10 +12,10 @@ import {PHONE_LEAD_REMARK,recipientIdentity} from './cps-wecom/domain.mjs';
 
 const secret='demo_secret_only_for_document';
 const members=[{wecom_corp_id:'ww_fixture',wecom_userid:'member_main',deviceNumber:'59',appSlot:'main',bindingVerified:true},{wecom_corp_id:'ww_fixture',wecom_userid:'member_clone',deviceNumber:'155',appSlot:'clone',bindingVerified:true}];
-const config=(callbackUrl='http://127.0.0.1:1/api/v1/lead/callback')=>parseClients(JSON.stringify([{appId:'cps_partner_demo',secret,callbackUrl,allowLoopbackTest:true,allDeviceStatus:true,members}]));
+const config=(callbackUrl='http://127.0.0.1:1/api/v1/lead/callback',options={})=>parseClients(JSON.stringify([{appId:'cps_partner_demo',secret,callbackUrl,allowLoopbackTest:true,allDeviceStatus:true,members,...options}]));
 const business=(id=123456n,member='member_main')=>({lead_id:id,phone:'13800138000',wecom_userid:member,wecom_corp_id:'ww_fixture'});
 const inventory=()=>({updatedAt:'fixture',capacity:{limit:2,active:0,remaining:2},devices:[...members.map(m=>({deviceNumber:m.deviceNumber,deviceName:m.deviceNumber,deviceId:'adb:fixture'+m.deviceNumber,online:true,adbOnline:true,agentOnline:true,listed:true,busy:false,available:true,wecomAllowed:true,remarkPhoneReady:true,appSlots:[{appSlot:m.appSlot}],occupancy:null})),{deviceNumber:'78',deviceName:'78',online:false,adbOnline:false,agentOnline:true,listed:true,busy:false,wecomAllowed:false,available:false,appSlots:[],unavailableReason:'wecom_not_configured'}]});
-async function fixture(t,{platform,fetchImpl,mode='send',clients=config()}={}) {
+async function fixture(t,{platform,fetchImpl,mode='send',clientOptions,clients=config(undefined,clientOptions)}={}) {
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'cps-wecom-test-'));
   let now=1793584800000,seq=0;const store=await createStore({file:path.join(dir,'journal.json')});const submissions=[];let task=null;
   platform ||= {mode,inventory:async()=>inventory(),submit:async lead=>{submissions.push(lead.requestId);return task={jobId:'fixture-job-'+lead.leadId,requestId:lead.requestId,deviceId:lead.deviceId,deviceNumber:lead.target.deviceNumber,appSlot:lead.target.appSlot,mode:platform.mode,status:'running',result:{}};},find:async()=>task};
@@ -41,6 +41,7 @@ test('INT64 survives parse, signature and callback serialization; duplicates/arr
 test('configuration rejects ambiguous member/slot, invalid callbacks and unknown auth',()=>{
   for(const callbackUrl of ['https://u:p@example.invalid/callback','http://example.invalid/callback','https://example.invalid/callback?secret=x'])assert.throws(()=>config(callbackUrl));
   assert.throws(()=>parseClients(JSON.stringify([{appId:'fixture',secret,callbackUrl:'https://example.invalid/callback',members:[members[0],members[0]]}])));
+  assert.throws(()=>config(undefined,{acceptCustomerNotFound:'true'}),/cps_clients_config_invalid/);
   assert.throws(()=>authenticate({app_id:'missing',sign:'0'.repeat(64)},config()));
 });
 test('all devices include offline and unmapped phones; account mapping/availability is explicit and private IDs stay private',async t=>{
@@ -103,6 +104,47 @@ test('verified duplicate callback retries with new signed nonce, without repeati
 test('a native unknown send or unrelated failure cannot be disguised as CPS success or frequency limit',async t=>{
   for(const result of [{code:'invitation_click_issued_delivery_unknown',sendStatus:'unknown',invitationSent:null},{code:'login_required',sendStatus:'not_attempted',invitationSent:false},{code:'not_found',sendStatus:'not_attempted'}]){
     const f=await fixture(t);await f.service.handle('POST',ROUTES.dispatch,f.signed(business()));await f.service.tick();Object.assign(f.task(),{status:'failed',result});f.advance(2000);await f.service.tick();assert.equal(f.store.snapshot().leads[0].stage,'needs_attention');assert.equal(f.callbacks.length,0);
+  }
+});
+test('confirmed absent customer uses the original signed failure callback across days without pausing the account',async t=>{
+  const f=await fixture(t,{clientOptions:{acceptCustomerNotFound:true}});
+  await f.service.handle('POST',ROUTES.dispatch,f.signed(business()));
+  await f.service.tick();
+  Object.assign(f.task(),{status:'failed',result:{code:'not_found',sendStatus:'not_attempted',sendClaimed:false,
+    invitationSent:false,remarkSaveStatus:'not_attempted',execution:{failurePhase:'recipient_search',cleanupConfirmed:true}}});
+  f.advance(2000);await f.service.tick();
+  f.advance(86400000);await f.service.tick();
+  assert.equal(f.store.snapshot().leads[0].stage,'completed');
+  assert.deepEqual(f.store.snapshot().limits,[]);
+  assert.equal(f.callbacks.length,1);
+  const body=f.callbacks[0];
+  assert.equal(body.lead_id,123456n);
+  assert.equal(body.result,'failed');
+  assert.equal(body.fail_reason,'用户不存在');
+  assert.equal(body.sign,signature(body,secret));
+  assert.equal((await f.service.handle('POST',ROUTES.dispatch,f.signed(business()))).body.success,true);
+  await f.service.tick();
+  assert.equal(f.submissions.length,1);
+  assert.equal(f.callbacks.length,1);
+});
+test('customer absence cannot be returned to a legacy receiver or inferred after a send or other failure',async t=>{
+  const absent={code:'not_found',sendStatus:'not_attempted',sendClaimed:false,invitationSent:false,
+    remarkSaveStatus:'not_attempted',execution:{failurePhase:'recipient_search',cleanupConfirmed:true}};
+  for(const [accept,result] of [
+    [false,absent],
+    [true,{...absent,code:'wecom_search_returned_without_result'}],
+    [true,{...absent,execution:{failurePhase:'invitation_send'}}],
+    [true,{...absent,sendClaimed:true,sendStatus:'unknown',invitationSent:null}],
+    [true,{...absent,remarkSaveStatus:'unknown'}]
+  ]){
+    const f=await fixture(t,{clientOptions:{acceptCustomerNotFound:accept}});
+    await f.service.handle('POST',ROUTES.dispatch,f.signed(business()));
+    await f.service.tick();
+    Object.assign(f.task(),{status:'failed',result});
+    f.advance(2000);await f.service.tick();await f.service.tick();
+    assert.equal(f.store.snapshot().leads[0].stage,'needs_attention');
+    assert.equal(f.callbacks.length,0);
+    assert.deepEqual(f.store.snapshot().limits,[]);
   }
 });
 test('successful callback requires both send confirmation and independent remark phone confirmation',async t=>{

@@ -81,6 +81,7 @@ export function parseClients(raw) {
   const result=new Map();const slots=new Set();const officialMembers=new Set();const accountPhones=new Set();
   for(const row of input) {
     if(!row||typeof row.appId!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.test(row.appId)||typeof row.secret!=='string'||row.secret.length<16||result.has(row.appId)||!Array.isArray(row.members)||row.members.length>500)throw Error('cps_clients_config_invalid');
+    if(row.acceptCustomerNotFound!==undefined&&typeof row.acceptCustomerNotFound!=='boolean')throw Error('cps_clients_config_invalid');
     let callback;try{callback=new URL(row.callbackUrl);}catch{throw Error('cps_callback_config_invalid');}
     const loopback=['127.0.0.1','[::1]'].includes(callback.hostname);
     if(callback.username||callback.password||callback.hash||callback.search||(callback.protocol!=='https:'&&!(row.allowLoopbackTest===true&&loopback&&callback.protocol==='http:')))throw Error('cps_callback_config_invalid');
@@ -98,7 +99,8 @@ export function parseClients(raw) {
       if(m.bindingVerified!==undefined&&typeof m.bindingVerified!=='boolean'||m.enabled!==undefined&&typeof m.enabled!=='boolean')throw Error('cps_member_config_invalid');
       members.set(key,{...m,bindingVerified:m.bindingVerified===true,enabled:m.enabled!==false});slots.add(physical);if(official)officialMembers.add(officialKey);if(phoneRouting)accountPhones.add(m.wecom_phone);
     }
-    result.set(row.appId,{appId:row.appId,secret:row.secret,callbackUrl:callback.href,members,phoneRouting,allDeviceStatus:row.allDeviceStatus===true});
+    result.set(row.appId,{appId:row.appId,secret:row.secret,callbackUrl:callback.href,members,phoneRouting,
+      allDeviceStatus:row.allDeviceStatus===true,acceptCustomerNotFound:row.acceptCustomerNotFound===true});
   }
   return result;
 }

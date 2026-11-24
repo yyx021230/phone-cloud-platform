@@ -19,10 +19,12 @@ export function mountWecomBindings({ scope, context, request, onSaved }) {
   const buttons = form.querySelectorAll("button");
   const controls = () => buttons.forEach(button => { button.disabled = busy || !configuration; });
   const selected = () => configuration?.bindings.find(row => row.deviceNumber === deviceNumber.value);
+  const legacyPaused = () => configuration?.disabledLegacy?.includes(deviceNumber.value);
   function showBinding() {
     const row = selected();
     wecomPhone.value = row?.wecomPhone || ""; wecomName.value = row?.wecomName || "";
-    status.textContent = row ? (row.enabled ? "已启用接单" : "已停用接单") : "";
+    status.textContent = row ? (row.enabled ? "已启用接单" : "已停用接单")
+      : legacyPaused() ? "原名单已停用。留空账号信息可恢复原配置。" : "";
   }
   function sync(ctx) {
     const token = ctx.role === "admin" ? ctx.token || "" : "";
@@ -54,8 +56,9 @@ export function mountWecomBindings({ scope, context, request, onSaved }) {
     const number = deviceNumber.value.trim(), enabled = event.submitter?.value !== "pause";
     if (!/^[1-9][0-9]{0,2}$/.test(number)) { status.textContent = "请输入有效的手机编号。"; return; }
     const input = { revision: configuration.revision, enabled };
-    if (enabled || !selected()) {
-      input.wecomPhone = wecomPhone.value.trim(); input.wecomName = wecomName.value.trim();
+    const phone = wecomPhone.value.trim(), name = wecomName.value.trim();
+    if (enabled && (!legacyPaused() || phone || name)) {
+      input.wecomPhone = phone; input.wecomName = name;
       if (!/^1[3-9][0-9]{9}$/.test(input.wecomPhone) || !input.wecomName) {
         status.textContent = "请输入企微登录手机号和昵称。"; return;
       }

@@ -5,6 +5,8 @@ import {PHONE_LEAD_REMARK,remarkName,recipientIdentity,physicalRecipientIdentity
 import {bounded} from './platform.mjs';
 const key=(app,id)=>JSON.stringify([app,id]);
 const fixedCode=value=>typeof value==='string'&&/^[a-z0-9_]{1,100}$/.test(value)?value:'execution_outcome_unknown';
+const RATE_LIMIT_REASON='添加好友过于频繁';
+const CUSTOMER_NOT_FOUND_REASON='用户不存在';
 const activeStages=new Set(['queued','dispatching','reconcile','submitted','callback_pending','callback_inflight']);
 const reasons={wecom_poco_unavailable:'指定手机的企微读取组件尚未就绪',member_not_configured:'指定企微成员未配置手机与主号/分身映射',member_binding_unverified:'指定企微成员未启用或未完成账号绑定核验',member_rate_limited:'指定企微成员添加过频，暂停新任务',device_not_listed:'指定成员的设备未上架',adb_offline:'指定成员的手机连接离线',agent_offline:'指定成员的执行端离线',device_busy:'指定成员的设备正在被占用',device_number_conflict:'指定成员的手机编号映射未确认',wecom_not_configured:'指定成员的设备或应用未在已验证企微范围',remark_phone_protocol_not_ready:'指定成员的执行器尚未就绪（备注手机号校验协议）',wecom_worker_exit_unconfirmed:'上一条企微任务已结束，设备正在复查执行器退出状态'};
 
@@ -49,15 +51,18 @@ export function createService({store,clients,platform,fetchImpl=fetch,clock=Date
   function currentMembers(client, inventory) {
     // Runtime bindings belong only to the installation's one phone-routed CPS
     // client. Task and callback identity stay in the original journal.
-    if (!Array.isArray(inventory.bindings) || !inventory.bindings.length) return client.members;
-    const overridden = new Set(inventory.bindings.map(row => row.deviceNumber));
+    const bindings = Array.isArray(inventory.bindings) ? inventory.bindings : [];
+    const retired = new Set(inventory.disabledLegacy || []);
+    if (!bindings.length && !retired.size) return client.members;
+    const overridden = new Set(bindings.map(row => row.deviceNumber));
     const members = new Map([...client.members].filter(([, member]) =>
-      member.appSlot !== "main" || !overridden.has(member.deviceNumber)));
+      !retired.has(member.deviceNumber) && (member.appSlot !== "main" || !overridden.has(member.deviceNumber))));
     if (clients.size !== 1 || !client.phoneRouting) return members;
     const originalMain = new Map([...client.members.values()].filter(member => member.appSlot === "main")
       .map(member => [member.deviceNumber, member]));
     const ambiguous = new Set();
-    for (const row of inventory.bindings) {
+    for (const row of bindings) {
+      if (retired.has(row.deviceNumber)) continue;
       const entry = { ...originalMain.get(row.deviceNumber), deviceNumber: row.deviceNumber, appSlot: "main", runtimeBinding: true,
         wecom_phone: row.wecomPhone, wecom_name: row.wecomName, enabled: row.enabled, bindingVerified: true };
       const key = memberKey(entry);
@@ -167,20 +172,27 @@ export function createService({store,clients,platform,fetchImpl=fetch,clock=Date
     return job&&job.deviceId===lead.deviceId&&job.requestId===lead.requestId&&job.appSlot===lead.target.appSlot&&job.deviceNumber===lead.target.deviceNumber&&job.mode===platform.mode;
   }
   const provenNotSent=result=>result.sendStatus==='not_attempted'&&result.sendClaimed!==true&&result.invitationSent===false&&result.remarkSaveStatus!=='unknown'&&result.execution?.cleanupConfirmed===true;
-  async function inspect(lead,job) {
+  async function inspect(lead,job,client) {
     if(!ownedJob(lead,job))return update(lead,(r,s)=>{r.stage='needs_attention';r.error='original_task_binding_unconfirmed';recipient(r,s,'unknown');});
     const result=job.result||{};
     if(!['succeeded','failed','stalled','expired','cancelled'].includes(job.status))return update(lead,(r,s)=>{r.stage='submitted';r.jobId=job.jobId;r.nextAt=clock()+2000;recipient(r,s,result.sendStatus==='unknown'?'unknown':'submitted');});
+    const rateLimited=result.code==='wecom_add_friend_too_frequent'&&result.addFriendLimitConfirmed===true
+      &&result.addFriendLimitProof==='wecom_system_dialog_v1';
     let outcome;
     if(result.code==='already_contact'&&result.sendStatus==='not_attempted'&&result.remarkSaveStatus!=='unknown')outcome={result:'duplicate'};
     else if(job.status==='succeeded'&&result.invitationRequestConfirmed===true&&result.remarkPhoneSet===true
         &&(confirmedWecomAck(result,{androidUser:job.androidUser}).invitationRequestConfirmed===true
           ||(platform.localInvitationProof===true&&['wecom_system_toast_v1','wecom_sent_overlay_v1'].includes(result.invitationRequestProof))))outcome={result:'success',remark_phone_set:true};
-    else if(result.code==='wecom_add_friend_too_frequent'&&result.addFriendLimitConfirmed===true&&result.addFriendLimitProof==='wecom_system_dialog_v1')outcome={result:'failed',fail_reason:'添加好友过于频繁'};
+    else if(rateLimited)outcome={result:'failed',fail_reason:RATE_LIMIT_REASON};
+    else if(client.acceptCustomerNotFound&&job.status==='failed'&&result.code==='not_found'
+        &&result.execution?.failurePhase==='recipient_search'&&result.sendStatus==='not_attempted'
+        &&result.sendClaimed===false&&result.invitationSent===false&&result.remarkSaveStatus==='not_attempted'){
+      outcome={result:'failed',fail_reason:CUSTOMER_NOT_FOUND_REASON};
+    }
     await update(lead,(r,s)=>{
       r.jobId=job.jobId;
       const state=outcome?.result==='duplicate'?'already_contact':outcome?.result==='success'?'request_confirmed':provenNotSent(result)?'not_sent':'unknown';recipient(r,s,state);
-      if(outcome?.result==='failed'){
+      if(outcome?.fail_reason===RATE_LIMIT_REASON){
         const at=Date.parse(job.completedAt||'');
         const valid=Number.isFinite(at)&&at>=r.createdAt-300000&&at<=clock()+300000;
         const limit={key:memberIdentity(r.target),until:valid?businessDayEnd(at):null,observedAt:valid?at:null};
@@ -199,7 +211,8 @@ export function createService({store,clients,platform,fetchImpl=fetch,clock=Date
     if(lead.callbackUrl!==client.callbackUrl)return update(lead,r=>{r.stage='needs_attention';r.error='callback_configuration_changed';});
     // CPS v1 pauses the receiving day's allocation. An old frequency callback
     // must not silently disable the same member again on a new business day.
-    if(lead.outcome.result==='failed'&&businessDay(lead.outcomeObservedAt)!==businessDay(clock()))return update(lead,r=>{r.stage='needs_attention';r.error='rate_limit_callback_day_changed';});
+    if(lead.outcome.fail_reason===RATE_LIMIT_REASON&&businessDay(lead.outcomeObservedAt)!==businessDay(clock()))return update(lead,r=>{r.stage='needs_attention';r.error='rate_limit_callback_day_changed';});
+    if(lead.outcome.fail_reason===CUSTOMER_NOT_FOUND_REASON&&!client.acceptCustomerNotFound)return update(lead,r=>{r.stage='needs_attention';r.error='customer_not_found_callback_not_enabled';});
     if(lead.attempts>=maxCallbackAttempts)return update(lead,r=>{r.stage='needs_attention';r.error='callback_retry_exhausted';});
     const body={lead_id:BigInt(lead.leadId),...lead.outcome,app_id:lead.appId,timestamp:clock(),nonce:nonce()};body.sign=signature(body,client.secret);
     await update(lead,r=>{r.stage='callback_inflight';r.attempts++;r.lastCallbackAt=clock();});
@@ -231,13 +244,13 @@ export function createService({store,clients,platform,fetchImpl=fetch,clock=Date
       await update(lead,(r,s)=>{r.stage='dispatching';r.dispatchStartedAt=clock();recipient(r,s,'submission_unknown');});
       try {
         const job=await platform.submit(lead,inv.revision);
-        await update(lead,r=>{r.jobId=job.jobId;r.stage='submitted';r.nextAt=clock();});return inspect(lead,job);
+        await update(lead,r=>{r.jobId=job.jobId;r.stage='submitted';r.nextAt=clock();});return inspect(lead,job,client);
       }catch(error){return update(lead,(r,s)=>{r.stage=error.noAdmission===true?'queued':'reconcile';r.error=error.noAdmission===true?'platform_busy_not_admitted':'submission_outcome_unknown';r.nextAt=clock()+5000;recipient(r,s,error.noAdmission===true?'reserved':'submission_unknown');});}
     }
     if(lead.target.runtimeBinding!==true&&!sameMember(client.members.get(memberKey(lead.input)),lead)) {
       return update(lead,r=>{r.stage='needs_attention';r.error='member_mapping_changed';});
     }
-    const job=await platform.find(lead);if(job)return inspect(lead,job);
+    const job=await platform.find(lead);if(job)return inspect(lead,job,client);
     return update(lead,(r,s)=>{r.stage='needs_attention';r.error='original_submission_not_found_no_replay';recipient(r,s,'unknown');});
   }
   async function tick() {

@@ -1,4 +1,4 @@
-import { createWecomAutomationPanel } from "./wecom-automation-ui.js?v=20261123-wecom-bindings-console";
+import { createWecomAutomationPanel } from "./wecom-automation-ui.js?v=20261124-wecom-legacy-retirement";
 import { renderLookupCardStatus } from "./lookup-card-status.js?v=20261021-scheduling-rc2";
 
 import { ScreenInactivityGuard } from "./screen-inactivity-guard.js?v=20260902-screen-idle-10m-baseline-v2";
@@ -724,7 +724,7 @@ function renderWecomAdmin(active) {
   if (!token) return;
   const view = { token };
   host.wecomView = view;
-  import("./wecom-admin.js?v=20261123").then(module => {
+  import("./wecom-admin.js?v=20261124-wecom-legacy-retirement").then(module => {
     if (host.wecomView === view) view.dispose = module.mountWecomAdmin(host, {
       context: () => ({ role: state.user?.role, token: state.token })
     });

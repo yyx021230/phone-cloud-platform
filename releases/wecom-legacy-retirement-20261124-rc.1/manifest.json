@@ -1,0 +1,71 @@
+{
+  "status": "local_candidate",
+  "productionConfigVerifiedAt": "2026-11-24T01:19:20.586Z",
+  "sourceBaseline": "88da77a12ae17491a847d793245a5c30ec336859",
+  "agentProtocolSource": "397ace16c9a8ab8e3ca13a1973d463bfd00213b0",
+  "productionReleaseManifestSha256": "34ad4fa18541fc319d00b04bcf12d38498769c2cbce564d03380bcd2c24b143c",
+  "runningImages": {
+    "main": "sha256:17b5cd27cb37c0ac5d708baa42d78ce8b52554bf440b43db51335ec755a763a6",
+    "cps": "sha256:0a4c51d92f51fcae18405d308e5abb983d850d6a791f819ba3774211c8ef815a"
+  },
+  "productionBindingsRevision": "dfdb7157-afaf-48f3-8ead-0fd5bbbe1fe4",
+  "targetWecomPool": [
+    200,
+    201,
+    202,
+    203,
+    204
+  ],
+  "legacyToDisable": [
+    23,
+    25,
+    43,
+    59,
+    93,
+    145,
+    155,
+    157
+  ],
+  "patchSha256": {
+    "cloud": "f9a3a5fb5fa79d900da778b80eb69c2e207a791101333e9a88812c6a1e35827e",
+    "agent": "c7dd0026e014fd862512c9b3c0b71e495b2b46c0d2b48dae92dcd7d080b59aff"
+  },
+  "files": {
+    "server/index.mjs": {
+      "runningSha256": "92202fd35262cfefabb60eaf773bc77147b60442c72038fdeb360c0908f560dd",
+      "candidateSha256": "f48310ebec8979a45ae07ad66cc6ec593c596512ea5e76be704fae3715a86041"
+    },
+    "server/wecom-device-bindings.mjs": {
+      "runningSha256": "b89a7241400e8fc1d11a351fd0fef669946f88aa5c9c3aa12cb39dcf57a91cef",
+      "candidateSha256": "410703326ac78136f8ac8d54ee6d6934a38f957d7995c3f57df46a136cca5b4f"
+    },
+    "public/app.js": {
+      "runningSha256": "ece5bc5fcb4c203d2adf9b9de23d56ce49ec1db950a31595ed9f1f359b99299e",
+      "candidateSha256": "11f8db469a496eca3f51fc220a1520e45e3fa4b3b8d2598e23e8d53584ec1c8b"
+    },
+    "public/index.html": {
+      "runningSha256": "4d47081a46f389fe5747d687a2fe659d812fc034a701f5d76c92a5c0444930fa",
+      "candidateSha256": "ea2e565515fb131a896012350a2bed1d1fb3c6d8a1872dbe8b23ecdb5d43428d"
+    },
+    "public/wecom-admin.js": {
+      "runningSha256": "9b3b5292d5a592883e936ee69351c3a6d96c1c8aabbabdf443808cef880b4b64",
+      "candidateSha256": "13a3c3b8839f0f9d82933d027280e87ae6a27eeb7fa891458c4f1a25e4307f6c"
+    },
+    "public/wecom-automation-ui.js": {
+      "runningSha256": "9372c84039188bde91ad603087fa769d50f8ca04b6d84c102ea062adb6b4786b",
+      "candidateSha256": "1c06614cb4040b0889521a0660263900546440d061a7bcc112c9227cb929a056"
+    },
+    "windows-agent/src/index.mjs": {
+      "runningSha256": "ba6b01a195b033f10f2192a983ca34b16ebe8ced93dfbe21b75fd476a0bc1032",
+      "candidateSha256": "1d0adf3b8a5ef3bc2483a19159429608e4913917cb89392698091f152e009cf8"
+    },
+    "windows-agent/src/wecom-preview-task.mjs": {
+      "runningSha256": "7ef00c42bdf24f76e6a8da6079d68a45d416f93e19142a67a6486ad7cb1e3ea9",
+      "candidateSha256": "1061fda5f4020514ca47d37738742a3dc0a56ab60cc12163604680a1988e871a"
+    },
+    "windows-agent/scripts/wecom_platform_preview.py": {
+      "runningSha256": "154c10b0b6d5c1841d3ca2ba8008c9d82eaddc3fa0945c52f29ae8c342ca07fd",
+      "candidateSha256": "13b1de171a67275ac0527bbd56d2eca6389b505607d0988dc338643518059761"
+    }
+  }
+}

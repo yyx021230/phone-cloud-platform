@@ -1,0 +1,11 @@
+{
+  "version": "xhs-focusless-login-20261123-rc.1",
+  "productionBaseSha256": "bbb9f236f2856012585ded21f8f197771277334e1853be066312b2bd7746cd16",
+  "candidateSha256": "64fc1558335184476d44314ab4c7bad14fc4f21e81b7b7a128f9ed8985ccef3c",
+  "rollbackPath": "releases/xhs-transport-read-20261120-rc.4/files/小红书数据同步.py",
+  "scope": {"phone": "159", "slot": "app2", "observationOnly": true},
+  "tests": {"targetedPassed": 31, "comparisonPassed": 240, "existingFailures": 6, "newFailures": 0},
+  "archivedWindowReplayPassed": true,
+  "originalDeviceRetest": false,
+  "deployed": false
+}

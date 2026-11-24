@@ -288,6 +288,53 @@ class RemarkFlowTests(unittest.TestCase):
 
 
 class RemarkAdapterTests(unittest.TestCase):
+    def test_saved_remarks_resume_after_presend_page_changes_without_replaying(self):
+        from test_wecom_script_acceptance import ScriptHarness
+
+        for affected in ({'close_remark'}, {'open_preview'}, {'close_remark', 'open_preview'}):
+            with self.subTest(affected=sorted(affected)):
+                h = ScriptHarness()
+                freeze = h.poco.freeze
+                transitions = set()
+                def changed_frame():
+                    if (h.commits == 1 and h.index < len(h.actions)
+                            and h.pending == h.actions[h.index] and h.pending in affected):
+                        transitions.add(h.pending)
+                        page = h.poco.screen
+                        return Poco(replace(page, nodes=page.nodes + (text('模拟的页面边缘变化', position=(.92, .03)),)))
+                    return freeze()
+
+                h.poco.freeze = changed_frame
+                with patch.object(r.time, 'sleep'):
+                    result = h.run(require_remark_phone=True)
+                self.assertTrue(result['readyToSend'], result)
+                self.assertIs(result['remarkPhoneSet'], True)
+                self.assertEqual(result['remarkSaveStatus'], 'confirmed')
+                self.assertEqual(transitions, affected)
+                self.assertEqual(h.commits, 1)
+                self.assertEqual([item['action'] for item in h.mutations], h.actions)
+
+    def test_post_save_navigation_rejects_changed_phone_ambiguous_or_covered_control(self):
+        saved = remark(r.DEFAULT_REMARK, r.DEFAULT_DESCRIPTION)
+        back = next(n for n in saved.nodes if n.name == r.BACK_ID)
+        contact = w.resolve_action('open_preview', PROFILE, PHONE)
+        for action, before, after in [
+            ('close_remark', saved, replace(saved, nodes=saved.nodes + (text('遮挡', position=back.position),))),
+            ('close_remark', saved, remark('changed', r.DEFAULT_DESCRIPTION)),
+            ('open_preview', PROFILE, replace(PROFILE, nodes=PROFILE.nodes + (text(OTHER, position=(.92,.03)),))),
+            ('open_preview', PROFILE, replace(PROFILE, nodes=PROFILE.nodes + (replace(contact, name='duplicate'),))),
+            ('open_preview', PROFILE, PREVIEW)
+        ]:
+            with self.subTest(action=action, nodes=len(after.nodes)):
+                p = Poco(before)
+                d = r.PocoRemarkDriver(p, lambda: w.PACKAGE, lambda: True)
+                expected = d.snapshot()
+                p.screen = after
+                context = r.RemarkContext(r.values(expected)) if action == 'close_remark' else None
+                with patch.object(r.time, 'sleep'), self.assertRaises(w.StopPreview):
+                    d.apply(action, expected, PHONE, context=context)
+                self.assertEqual(p.effects, [])
+
     def test_same_verified_202_form_can_settle_after_a_non_overlapping_page_change(self):
         names = {r.NAME_ID: w.PACKAGE + ':id/d67', r.DESCRIPTION_ID: w.PACKAGE + ':id/d4r',
                  r.BACK_ID: w.PACKAGE + ':id/o62', w.PACKAGE + ':id/d_f': w.PACKAGE + ':id/df3'}
