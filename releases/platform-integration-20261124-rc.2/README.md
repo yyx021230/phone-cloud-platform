@@ -2,7 +2,7 @@
 
 本地候选。以 `9a4f8f0a`（11 月 23 日生产部分发布回执）为 Git 基线；[生产文件指纹](PRODUCTION_BASELINE.json) 沿用当日只读核验。该分支替换 rc.1 作为下一次业务发布候选，不修改已有标签、`main` 或线上。
 
-后续状态单独记录：[生产镜像构建与暂存回执](PRODUCTION_STAGED.md)。已暂存不等于已切换。
+后续状态单独记录：[生产镜像构建与暂存回执](PRODUCTION_STAGED.md)、[生产部分发布回执](PRODUCTION_PARTIAL.md)。已应用两项云端组件和三个独立 Windows 文件，常驻 Agent 尚未切换。
 
 | 来源 | 归并范围 |
 |---|---|
