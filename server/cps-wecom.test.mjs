@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {signature,parseBody,stringifyBody,authenticate,parseClients,dispatchInput,ROUTES} from './cps-wecom/protocol.mjs';
+import {signature,parseBody,stringifyBody,authenticate,parseClients,dispatchInput,fingerprint,ROUTES} from './cps-wecom/protocol.mjs';
 import {createStore} from './cps-wecom/store.mjs';
 import {createService} from './cps-wecom/service.mjs';
 import {createPlatform} from './cps-wecom/platform.mjs';
 import {createHttpServer,listen} from './cps-wecom/http.mjs';
+import {PHONE_LEAD_REMARK,recipientIdentity} from './cps-wecom/domain.mjs';
 
 const secret='demo_secret_only_for_document';
 const members=[{wecom_corp_id:'ww_fixture',wecom_userid:'member_main',deviceNumber:'59',appSlot:'main',bindingVerified:true},{wecom_corp_id:'ww_fixture',wecom_userid:'member_clone',deviceNumber:'155',appSlot:'clone',bindingVerified:true}];
@@ -117,8 +118,9 @@ test('platform bridge joins only verified private identities, requests phone pro
     return new Response(JSON.stringify(body),{status:200});
   }});
   const rows=await adapter.inventory();assert.equal(rows.devices[0].deviceId,'adb:verified');assert.equal(rows.devices[0].remarkPhoneReady,true);assert.equal(rows.devices[1].deviceId,null);
-  await adapter.submit({leadId:'12345678',input:{phone:'13800138000'},requestId:'cps_fixture',deviceId:'adb:verified',target:{appSlot:'main'}});
-  const sent=JSON.parse(calls.at(-1).options.body);assert.equal(sent.requireRemarkPhone,true);assert.equal(sent.remarkName,'12345678');assert.equal(sent.phoneNumber,'13800138000');assert.equal(sent.description,'leadId:12345678');assert.equal(sent.mode,'preview');
+  await adapter.submit({leadId:'12345678',input:{phone:'13800138000',wecom_phone:'13900139000'},remarkFormat:PHONE_LEAD_REMARK,
+    requestId:'cps_fixture',deviceId:'adb:verified',target:{appSlot:'main'}});
+  const sent=JSON.parse(calls.at(-1).options.body);assert.equal(sent.requireRemarkPhone,true);assert.equal(sent.remarkName,'13800138000_12345678');assert.equal(sent.phoneNumber,'13800138000');assert.equal(sent.description,'leadId:12345678');assert.equal(sent.mode,'preview');
   await adapter.submit({leadId:'9223372036854775807',input:{phone:'13800138000'},target:{appSlot:'main'}});
   const longest=JSON.parse(calls.at(-1).options.body);assert.equal(longest.remarkName,'9223372036854775807');assert.equal(longest.description,'leadId:9223372036854775807');assert.equal(longest.phoneNumber,'13800138000');assert.equal(longest.requireRemarkPhone,true);
 });
@@ -147,25 +149,28 @@ test('HTTP oversized body is rejected with a defined response before authenticat
   assert.equal(r.status,413);assert.equal((await r.json()).code,2003);assert.equal(f.store.snapshot().nonces.length,0);assert.equal(f.store.snapshot().leads.length,0);
 });
 
-test('lead-only remarks admit nine-digit and maximum INT64 IDs without losing idempotency',async t=>{
+test('remarks exceeding 20 characters reject new leads before any reservation',async t=>{
+  const f=await fixture(t);
   for(const lead_id of [123456789n,9223372036854775807n]){
-    const f=await fixture(t);
     const r=await f.service.handle('POST',ROUTES.dispatch,f.signed(business(lead_id)));
-    assert.equal(r.body.success,true);
-    assert.equal((await f.service.handle('POST',ROUTES.dispatch,f.signed(business(lead_id)))).body.success,true);
-    assert.equal(f.store.snapshot().leads.length,1);assert.equal(f.store.snapshot().leads[0].leadId,lead_id.toString());
-    assert.equal(f.store.snapshot().recipients.length,1);await f.service.tick();assert.equal(f.submissions.length,1);
+    assert.equal(r.body.success,false);
+    assert.equal(r.body.code,2003);
+    assert.match(r.body.message,/lead_id最多8位/);
   }
+  await f.service.tick();
+  assert.equal(f.store.snapshot().leads.length,0);
+  assert.equal(f.store.snapshot().recipients.length,0);
+  assert.equal(f.submissions.length,0);
 });
 
-test('signed HTTP preserves maximum INT64 through remark, phone proof request and callback',async t=>{
+test('signed HTTP sends a 20-character remark and preserves the original callback lead ID',async t=>{
   const posts=[];const adapter=createPlatform({baseUrl:'http://127.0.0.1:1',token:'fixture-private-platform-token',mode:'send',fetchImpl:async(url,options)=>{
     let body;
     if(url.pathname.endsWith('wecom-cps-devices'))body={devices:members.map(m=>({deviceNumber:m.deviceNumber,deviceId:'adb:fixture'+m.deviceNumber,cpsRemarkPhoneReady:true}))};
     else if(url.pathname.endsWith('wecom/devices'))body=inventory();
     else{
       assert.equal(options.method,'POST');const input=JSON.parse(options.body);posts.push(input);
-      body={task:{jobId:'fixture-max-id',deviceId:input.deviceId,deviceNumber:'59',appSlot:input.appSlot,requestId:input.requestId,mode:input.mode,status:'failed',result:{code:'already_contact',sendStatus:'not_attempted',remarkSaveStatus:'not_attempted'}}};
+      body={task:{jobId:'fixture-max-remark',deviceId:input.deviceId,deviceNumber:'59',appSlot:input.appSlot,requestId:input.requestId,mode:input.mode,status:'failed',result:{code:'already_contact',sendStatus:'not_attempted',remarkSaveStatus:'not_attempted'}}};
     }
     return new Response(JSON.stringify(body),{status:200});
   }});
@@ -175,15 +180,57 @@ test('signed HTTP preserves maximum INT64 through remark, phone proof request an
     const response=await fetch('http://127.0.0.1:'+address.port+ROUTES.dispatch,{method:'POST',headers:{'content-type':'application/json'},body:f.signed(input)});
     assert.equal(response.status,200);return response.json();
   };
-  const input=business(9223372036854775807n);
+  const input=business(12345678n);
   assert.equal((await post(input)).success,true);assert.equal((await post(input)).success,true);
+  assert.equal(f.store.snapshot().leads[0].remarkFormat,PHONE_LEAD_REMARK);
   await f.service.tick();assert.equal(posts.length,1);
-  assert.equal(posts[0].remarkName,'9223372036854775807');assert.equal(posts[0].description,'leadId:9223372036854775807');
+  assert.equal(posts[0].remarkName,'13800138000_12345678');assert.equal(posts[0].description,'leadId:12345678');
   assert.equal(posts[0].phoneNumber,input.phone);assert.equal(posts[0].requireRemarkPhone,true);
-  await f.service.tick();assert.equal(f.callbacks.length,1);assert.equal(f.callbacks[0].lead_id,9223372036854775807n);
+  await f.service.tick();assert.equal(f.callbacks.length,1);assert.equal(f.callbacks[0].lead_id,input.lead_id);
   assert.equal(f.callbacks[0].result,'duplicate');assert.equal(signature(f.callbacks[0],secret),f.callbacks[0].sign);
   assert.equal((await post(input)).success,true);await f.service.tick();assert.equal(posts.length,1);
-  assert.equal((await post(business(9223372036854775806n))).code,2003);
+  assert.equal((await post(business(12345677n))).code,2003);
+});
+
+test('restart retains the accepted remark format for an original legacy lead and a new lead',async t=>{
+  const f=await fixture(t);
+  const legacy=business(9223372036854775807n);
+  const input=dispatchInput(legacy);
+  const recipientKey=recipientIdentity(input);
+  const target=f.clients.get('cps_partner_demo').members.values().next().value;
+  await f.store.transact(s=>{
+    s.recipients.push({key:recipientKey,appId:'cps_partner_demo',leadId:input.lead_id,state:'reserved'});
+    s.leads.push({appId:'cps_partner_demo',leadId:input.lead_id,input,fingerprint:fingerprint(input),
+      target,recipientKey,requestId:'cps_fixture_original_legacy',deviceId:'adb:fixture59',
+      stage:'queued',createdAt:f.now(),nextAt:f.now(),attempts:0});
+  });
+  const current=business(12345678n,'member_clone');
+  assert.equal((await f.service.handle('POST',ROUTES.dispatch,f.signed(current))).body.success,true);
+  await f.close();
+  const store=await createStore({file:path.join(f.dir,'journal.json')});
+  const posts=[];
+  const platform=createPlatform({baseUrl:'http://127.0.0.1:1',token:'fixture-platform',mode:'send',fetchImpl:async(url,options)=>{
+    let body;
+    if(url.pathname.endsWith('wecom-cps-devices'))body={devices:inventory().devices.map(d=>({...d,cpsRemarkPhoneReady:d.remarkPhoneReady}))};
+    else if(url.pathname.endsWith('wecom/devices'))body=inventory();
+    else {
+      const payload=JSON.parse(options.body);
+      posts.push(payload);
+      body={task:{jobId:payload.requestId,deviceId:payload.deviceId,deviceNumber:payload.appSlot==='main'?'59':'155',
+        requestId:payload.requestId,appSlot:payload.appSlot,mode:payload.mode,status:'running',result:{}}};
+    }
+    return new Response(JSON.stringify(body),{status:200});
+  }});
+  const next=createService({store,clients:f.clients,platform,clock:f.now});
+  try {
+    for(const lead of [legacy,current])assert.equal((await next.handle('POST',ROUTES.dispatch,f.signed(lead))).body.success,true);
+    await next.tick();await next.tick();
+    assert.equal(posts.length,2);
+    assert.equal(posts.find(p=>p.requestId==='cps_fixture_original_legacy').remarkName,legacy.lead_id.toString());
+    assert.equal(posts.find(p=>p.appSlot==='clone').remarkName,'13800138000_12345678');
+  } finally {
+    await next.close();
+  }
 });
 
 test('two-minute timeout, fresh lead ID, restart and phone migration cannot bypass the logical recipient fence',async t=>{

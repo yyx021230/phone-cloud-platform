@@ -315,12 +315,14 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   const cpsCall=async(endpoint,input)=>{const body={...input,app_id:'fixture_cps',timestamp:Date.now(),nonce:(await import('node:crypto')).randomBytes(16).toString('hex')};body.sign=signature(body,cpsSecret);const r=await fetch('http://127.0.0.1:'+cpsServer.address().port+endpoint,{method:'POST',headers:{'content-type':'application/json'},body:stringifyBody(body)});assert.equal(r.status,200);return r.json();};
   assert.equal((await request('GET',cpsPoll,agent)).task,null);
   const cpsDevices=await cpsCall(ROUTES.devices,{});assert.equal(cpsDevices.result.total,inventoryTotal);assert.equal(cpsDevices.result.devices.find(d=>d.device_number==='43').accounts[0].wecom_userid,'member_main');
-  const lead={lead_id:9223372036854775807n,phone:'13800138000',wecom_corp_id:'ww_fixture',wecom_userid:'member_main'};
-  assert.equal((await cpsCall(ROUTES.dispatch,{...lead,lead_id:9223372036854775808n})).code,2003);assert.equal(cpsStore.snapshot().leads.length,0);
+  const lead={lead_id:12345678n,phone:'19900000054',wecom_corp_id:'ww_fixture',wecom_userid:'member_main'};
+  for(const lead_id of [123456789n,9223372036854775807n,9223372036854775808n])
+    assert.equal((await cpsCall(ROUTES.dispatch,{...lead,lead_id})).code,2003);
+  assert.equal(cpsStore.snapshot().leads.length,0);
   assert.equal((await cpsCall(ROUTES.dispatch,lead)).success,true);assert.equal((await cpsCall(ROUTES.dispatch,lead)).success,true);
-  await cpsService.tick();const leadTask=(await request('GET',cpsPoll,agent)).task;assert.equal(leadTask.payload.requireRemarkPhone,true);assert.equal(leadTask.payload.remarkName,'9223372036854775807');assert.equal(leadTask.payload.description,'leadId:9223372036854775807');assert.equal(leadTask.payload.phoneNumber,lead.phone);assert.equal(leadTask.payload.mode,'send');
+  await cpsService.tick();const leadTask=(await request('GET',cpsPoll,agent)).task;assert.equal(leadTask.payload.requireRemarkPhone,true);assert.equal(leadTask.payload.remarkName,lead.phone+'_12345678');assert.equal(leadTask.payload.description,'leadId:12345678');assert.equal(leadTask.payload.phoneNumber,lead.phone);assert.equal(leadTask.payload.mode,'send');
   await request('POST',`/api/v1/windows-agent-tasks/${leadTask.taskId}/status`,agent,{status:'failed',result:{previewStatus:'blocked',previewCode:'already_contact',invitationSent:false,sendStatus:'not_attempted',remarkSaveStatus:'not_attempted'}});
-  cpsNow+=2001;await cpsService.tick();await cpsService.tick();assert.equal(callbackRows.length,1);assert.equal(callbackRows[0].lead_id,9223372036854775807n);assert.equal(callbackRows[0].result,'duplicate');assert.equal(cpsStore.snapshot().leads[0].stage,'completed');
+  cpsNow+=2001;await cpsService.tick();await cpsService.tick();assert.equal(callbackRows.length,1);assert.equal(callbackRows[0].lead_id,lead.lead_id);assert.equal(callbackRows[0].result,'duplicate');assert.equal(cpsStore.snapshot().leads[0].stage,'completed');
   // A native application acknowledgement is distinct from recipient delivery.
   await request('GET',cpsPoll,agent);
   const sentLead={...lead,lead_id:2n,phone:'13900139001'};assert.equal((await cpsCall(ROUTES.dispatch,sentLead)).success,true);
@@ -391,7 +393,7 @@ test("preview HTTP covers authentication, legacy and local phones, leases, origi
   const picked=[];for(let i=0;i<3;i++){const task=(await request('GET',cpsPoll,agent)).task;assert.equal(task.type,'wecom_customer_preview');assert.equal(task.payload.androidUser,0);assert.equal(task.payload.appSlot,'main');assert.equal(task.payload.requireRemarkPhone,true);picked.push(task);}
   assert.deepEqual(picked.map(t=>t.payload.deviceNumber).sort(),singleNumbers);
   const task200=picked.find(t=>t.payload.deviceNumber==='200'),thirdTask=picked.find(t=>t.payload.deviceNumber===thirdDeviceNumber),task202=picked.find(t=>t.payload.deviceNumber==='202');
-  assert.equal(task200.payload.remarkName,'1000200');assert.equal(task200.payload.description,'leadId:1000200');assert.equal(task200.payload.phoneNumber,a.phone);
+  assert.equal(task200.payload.remarkName,a.phone+'_1000200');assert.equal(task200.payload.description,'leadId:1000200');assert.equal(task200.payload.phoneNumber,a.phone);
   await request('POST',`/api/v1/windows-agents/fixture-agent/wecom-preview-tasks/${task200.taskId}/send-claim`,agent,{},201);
   await request('POST',`/api/v1/windows-agent-tasks/${task200.taskId}/status`,agent,{status:'succeeded',result:{previewStatus:'send_attempted',previewCode:'invitation_click_issued_delivery_unknown',invitationSent:null,sendStatus:'unknown',remarkSaveStatus:'confirmed',remarkPhoneSet:true,invitationRequestConfirmed:true,invitationRequestProof:'wecom_system_dialog_v1'}});
   await request('POST',`/api/v1/windows-agent-tasks/${task202.taskId}/status`,agent,{status:'failed',result:{previewStatus:'blocked',previewCode:'already_contact',invitationSent:false,sendStatus:'not_attempted',remarkSaveStatus:'not_attempted'}});

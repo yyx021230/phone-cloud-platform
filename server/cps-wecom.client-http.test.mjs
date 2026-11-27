@@ -99,7 +99,8 @@ test(`CPS external HTTP lifecycle (${long?'real 121-second timeout':'short defau
       let raw='';for await(const b of req)raw+=b;
       if(req.method==='POST'&&req.url===taskPath){
         const input=JSON.parse(raw);submissions.set(input.requestId,(submissions.get(input.requestId)||0)+1);
-        assert.match(input.description,/^leadId:\d+$/);assert.equal(input.remarkName,input.description.slice('leadId:'.length));
+        assert.match(input.description,/^leadId:\d+$/);
+        assert.equal(input.remarkName,input.phoneNumber+'_'+input.description.slice('leadId:'.length));
         assert.equal(input.requireRemarkPhone,true);
         if(input.description==='leadId:208'&&!raceLookup){
           raceLookup=(await platformCall('POST',lookupPath,admin,{deviceId:'adb:'+phones['155'].serial},201)).session;

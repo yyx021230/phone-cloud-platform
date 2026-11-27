@@ -65,6 +65,49 @@ def run(device, **kwargs):
 
 
 class PreviewFlowTests(unittest.TestCase):
+    def team_notice_home(self):
+        title = w.Node("android.widget.TextView", text="企业微信团队", name=w.PACKAGE + ":id/ibs",
+                       position=(366 / 1080, 1312.5 / 2408), size=(288 / 1080, 65 / 2408))
+        notice = w.Node("android.widget.TextView", text="为了保障你的账号安全，本次申请添加联系人，需先进行安全验证",
+                        name=w.PACKAGE + ":id/n4g", position=(585 / 1080, 1378 / 2408),
+                        size=(726 / 1080, 54 / 2408))
+        return replace(HOME, nodes=HOME.nodes + (title, notice))
+
+    def test_204_team_notice_summary_does_not_block_home_navigation(self):
+        home = self.team_notice_home()
+        w.guard(home)
+        self.assertEqual(w.resolve_action("open_menu", home, PHONE).desc, "更多")
+        device = Device(frames=[home, *PATH[1:]])
+        self.assertEqual(run(device)["code"], "stopped_before_send")
+        self.assertNotIn("send", device.calls)
+
+    def test_active_verification_still_blocks_even_with_a_team_notice_summary(self):
+        home = self.team_notice_home()
+        for extra in (
+            w.Node("android.widget.TextView", text="安全验证", name="android:id/message"),
+            w.Node("android.widget.Button", text="去核验", name="android:id/button1"),
+            w.Node("android.widget.TextView", desc="请完成验证"),
+        ):
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(w.StopPreview, "human_required"):
+                    w.guard(replace(home, nodes=home.nodes + (extra,)))
+
+    def test_historical_summary_exception_requires_the_observed_home_row(self):
+        home = self.team_notice_home()
+        title, notice = home.nodes[-2:]
+        changed_pages = [
+            replace(home, nodes=HOME.nodes + (notice,)),
+            replace(home, nodes=HOME.nodes + (replace(title, position=(.33, .30)), notice)),
+            replace(home, nodes=HOME.nodes + (title, replace(notice, name=w.PACKAGE + ":id/other"))),
+            replace(home, nodes=HOME.nodes + (title, replace(notice, desc="安全验证"))),
+            replace(home, nodes=HOME.nodes + (title, replace(notice, text=notice.text + "，操作过于频繁"))),
+            frame(title, notice),
+        ]
+        for page in changed_pages:
+            with self.subTest(page=page):
+                with self.assertRaisesRegex(w.StopPreview, "human_required"):
+                    w.guard(page)
+
     def test_dual_result_opens_personal_wechat_after_search_and_verifies_detail(self):
         class DualDevice(Device):
             def apply(self, action, expected, phone, check_budget):

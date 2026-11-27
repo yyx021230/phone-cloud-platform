@@ -52,6 +52,31 @@ def run(driver,**kwargs):
 
 
 class RemarkFlowTests(unittest.TestCase):
+    def test_203_slow_remark_reaches_invitation_using_host_budget(self):
+        from wecom_platform_preview import recipient_preview_timeout
+
+        for phone, expected in [('203', 'stopped_before_send'), ('202', 'timeout')]:
+            with self.subTest(phone=phone):
+                elapsed = [0]
+                device = Driver()
+                original_apply = device.apply
+
+                def slow_open(action, screen, customer, check_budget, context=None):
+                    if action == 'open_preview':
+                        elapsed[0] = 121
+                    original_apply(action, screen, customer, check_budget, context)
+
+                device.apply = slow_open
+                result = run(device, require_remark_phone=True, clock=lambda: elapsed[0],
+                             timeout=recipient_preview_timeout(phone, 210, 20))
+                self.assertEqual(result['code'], expected)
+                self.assertEqual(result['remarkSaveStatus'], 'confirmed')
+                self.assertFalse(result['invitationSent'])
+
+        device = Driver()
+        self.assertEqual(run(device, timeout=151)['code'], 'invalid_budget')
+        self.assertFalse(device.calls)
+
     def test_v2156a_layout_matches_phone_and_closes_using_observed_button(self):
         mapping = {r.NAME_ID: w.PACKAGE + ':id/d6g', r.DESCRIPTION_ID: w.PACKAGE + ':id/d51',
                    r.BACK_ID: w.PACKAGE + ':id/o6d', w.PACKAGE + ':id/d_f': w.PACKAGE + ':id/dfc'}

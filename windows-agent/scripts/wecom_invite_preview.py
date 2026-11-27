@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 
 WORKFLOW = "wecom-invite-preview-v1"
+MAX_PREVIEW_SECONDS = 150
 # For a dedicated host's already connected PocoAgent. Page readiness is polled
 # by run_preview; do not add another fixed post-click wait in the SDK.
 PREVIEW_POCO_OPTIONS = {"pre_action_wait_for_appearance": 0,
@@ -147,9 +148,12 @@ def guard(screen):
     )
     if system_limit or wecom_limit:
         raise StopPreview('wecom_add_friend_too_frequent')
-    texts = [v for n in screen.nodes if n.visible for v in (n.text, n.desc)]
-    if any(marker in v for v in texts for marker in HUMAN_MARKERS):
-        raise StopPreview("human_required")
+    for node in screen.nodes:
+        if not node.visible:
+            continue
+        markers = {marker for marker in HUMAN_MARKERS if marker in node.text or marker in node.desc}
+        if markers and (markers != {"安全验证"} or not _is_team_notice_summary(screen, node)):
+            raise StopPreview("human_required")
     if any(screen.has(v) for v in ("手机号登录", "登录", "登录已过期", "重新登录", "登录失效，请重新登录。", "登录失效，请重新登录")):
         raise StopPreview("login_required")
     if any(screen.has(v) for v in ("该用户不存在", "用户不存在", "未找到相关用户")):
@@ -164,6 +168,29 @@ def unique(nodes):
 
 def is_home(screen):
     return all(screen.has(v) for v in ("消息", "工作台", "通讯录"))
+
+
+def _is_team_notice_summary(screen, node):
+    # 204's observed WeCom inbox shows the already-delivered notice as a chat
+    # summary. A live verification dialog is a separate node and still stops.
+    if (node.kind != "android.widget.TextView" or node.name != PACKAGE + ":id/n4g"
+            or not node.text.startswith("为了保障你的账号安全，本次申请添加")
+            or "需先进行安全验证" not in node.text or node.desc not in ("", node.text)
+            or not is_home(screen) or screen.has("去核验")):
+        return False
+    x, y = node.position
+    width, height = node.size
+    if not (0.12 < y < 0.90 and 0 < width < 0.90 and 0 < height <= 0.06):
+        return False
+    left = x - width / 2
+    titles = [
+        title for title in screen.nodes
+        if title.visible and title.kind == "android.widget.TextView" and title.text == "企业微信团队"
+        and title.name == PACKAGE + ":id/ibs" and 0 < title.size[1] <= 0.06
+        and abs(title.position[0] - title.size[0] / 2 - left) <= 0.02
+        and 0.012 <= y - title.position[1] <= 0.055
+    ]
+    return len(titles) == 1
 
 
 def is_menu(screen):
@@ -374,7 +401,7 @@ def run_preview(driver, request, timeout=45, max_reads=90, cancelled=lambda: Fal
     try:
         phone = validate_request(request)
         if (not isinstance(timeout, (int, float)) or not math.isfinite(timeout)
-                or not 1 <= timeout <= 120 or type(max_reads) is not int or not 1 <= max_reads <= 240):
+                or not 1 <= timeout <= MAX_PREVIEW_SECONDS or type(max_reads) is not int or not 1 <= max_reads <= 240):
             raise StopPreview("invalid_budget")
         deadline = clock() + timeout
 

@@ -16,7 +16,7 @@ class SplashWaitTests(unittest.TestCase):
     def run_navigation(self,*,number='25',home_after=6,activity_change=None):
         raw=Path(host.__file__).read_text()
         start=raw.index('        with trace.phase("home_navigation", 60, "home_navigation_timeout"):')
-        end=raw.index('        remaining=min(120',start)
+        end=raw.index('        remaining=',start)
         block=textwrap.dedent(raw[start:end]);clock=[0.];reads=[];last=[BLANK];captures=[];overlay_reads=[]
         def snapshot():
             reads.append(1);clock[0]+=1

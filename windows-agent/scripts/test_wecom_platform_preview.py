@@ -33,6 +33,13 @@ class HostGuardTests(unittest.TestCase):
                     androidUser=row["androidUser"],phoneNumber="13800138000",previewOnly=True,
                     agentId="fixture-agent",serverBaseUrl="http://127.0.0.1:8787",agentToken="fixture-only-token")
 
+    def test_recipient_budget_allows_203_slow_remark_without_moving_host_deadline(self):
+        self.assertEqual(host.recipient_preview_timeout('203', 210, 20), 150)
+        for number in ('200', '201', '202', '204'):
+            self.assertEqual(host.recipient_preview_timeout(number, 210, 20), 120)
+        self.assertEqual(host.recipient_preview_timeout('203', 210, 70), 130)
+        self.assertLess(host.recipient_preview_timeout('203', 210, 194), 10)
+
     def test_send_verifier_records_latest_page_without_waking_or_replaying_input(self):
         before = host.w.Screen(host.w.PACKAGE, ())
         after = host.w.Screen(host.w.PACKAGE, (host.w.Node(

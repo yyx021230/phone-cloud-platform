@@ -590,6 +590,14 @@ def reusable_poco(enabled):
                      remove_forward=remove_reader_forward, healthy=health)
 
 
+def recipient_preview_timeout(device_number, task_deadline, now):
+    # On 203's measured build, verified remark save/readback reached the
+    # original 120-second recipient limit just before opening the invitation.
+    # Reuse a portion of the existing task budget without extending its lease.
+    recipient_limit = getattr(w, 'MAX_PREVIEW_SECONDS', 120) if device_number == '203' else 120
+    return min(recipient_limit, task_deadline - now - 10)
+
+
 def run_host(value, diagnostic_stream=None, *, authority=None, capture_failures=False):
     global config, SERIAL, selected_user, initial_adb, deadline, cleaning_up, trace, external_authority, resource_state, primary_failure, causal_business_budget
     global failure_capture
@@ -853,7 +861,7 @@ def run_host(value, diagnostic_stream=None, *, authority=None, capture_failures=
                 with calls.call('ui.return_back'):mutate("input keyevent 4")
                 time.sleep(.3)
             if not home:raise SafeStop("home_not_confirmed")
-        remaining=min(120,deadline-time.monotonic()-10)
+        remaining=recipient_preview_timeout(config['deviceNumber'], deadline, time.monotonic())
         if remaining<10:raise SafeStop("preview_job_budget_exhausted")
         with trace.phase("recipient_search"):
             if scoped_201:
